@@ -1,0 +1,19 @@
+[project]
+name = "cr3read"
+version = "0.1.0"
+description = "Read Canon CR3 files as unpacked 16-bit Bayer sensor data."
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+    "rawpy>=0.28",
+]
+
+[project.scripts]
+cr3read = "cr3read.__main__:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
