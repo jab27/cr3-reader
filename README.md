@@ -47,4 +47,4 @@ frame.white_balance    # fire tal i channel_order
 .venv\Scripts\python -m unittest discover -s tests
 ```
 
-Testene dækker mønster-afkodning og en manglende fil. Peg kommandoen på en af dine egne CR3-filer for at se de udpakkede pixels.
+Testene dækker mønster-afkodning, en manglende fil og CR3-filerne i `TestImages`. De billeder er lokale og kommer ikke med i git.
