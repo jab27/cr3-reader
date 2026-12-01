@@ -10,7 +10,8 @@ from pathlib import Path
 import numpy as np
 
 from cr3read.__main__ import main
-from cr3read.load import bayer_pattern, load_cr3
+from cr3read.container import format_contents, read_contents
+from cr3read.load import ColorPlane, RawFrame, bayer_pattern, color_planes, load_cr3
 
 ROOT = Path(__file__).resolve().parents[1]
 IMAGES = ROOT / "TestImages"
@@ -36,6 +37,26 @@ class BayerPatternTests(unittest.TestCase):
     def test_bggr(self) -> None:
         raw_pattern = np.array([[2, 1], [3, 0]])
         self.assertEqual(bayer_pattern("RGBG", raw_pattern), "BGGR")
+
+
+class ColorPlaneTests(unittest.TestCase):
+    def test_rggb_quarters(self) -> None:
+        bayer = np.arange(16, dtype=np.uint16).reshape(4, 4)
+        frame = RawFrame(
+            bayer=bayer,
+            pattern="RGGB",
+            channel_order="RGBG",
+            black_level=(0, 0, 0, 0),
+            white_level=15,
+            white_balance=(1.0, 1.0, 1.0, 1.0),
+        )
+        red, green_on_red, green_on_blue, blue = color_planes(frame)
+        self.assertEqual([plane.name for plane in (red, green_on_red, green_on_blue, blue)], list("RGGB"))
+        np.testing.assert_array_equal(red.pixels, [[0, 2], [8, 10]])
+        np.testing.assert_array_equal(green_on_red.pixels, [[1, 3], [9, 11]])
+        np.testing.assert_array_equal(green_on_blue.pixels, [[4, 6], [12, 14]])
+        np.testing.assert_array_equal(blue.pixels, [[5, 7], [13, 15]])
+        self.assertIsInstance(red, ColorPlane)
 
 
 class LoadCr3Tests(unittest.TestCase):
@@ -69,6 +90,21 @@ class LoadCr3Tests(unittest.TestCase):
         self.assertIn("form: 5488 x 8222", text)
         self.assertIn("mønster: RGGB", text)
         self.assertIn("hvidbalance: (1907.0, 1024.0, 1591.0, 1024.0)", text)
+        self.assertIn("indhold:", text)
+        self.assertIn("THMB", text)
+
+
+class ContentsTests(unittest.TestCase):
+    def test_lists_previews_in_local_cr3(self) -> None:
+        items = read_contents(IMAGES / "_38A5551.CR3")
+        by_name = {item.name: item for item in items}
+        self.assertEqual(by_name["ftyp"].summary, "Filtype. Canon CR3 (crx).")
+        self.assertEqual((by_name["THMB"].width, by_name["THMB"].height), (160, 120))
+        self.assertEqual((by_name["uuid"].width, by_name["uuid"].height), (1620, 1080))
+        self.assertEqual((by_name["mdat"].width, by_name["mdat"].height), (8192, 5464))
+        text = format_contents(items)
+        self.assertIn("XMP-tekst", text)
+        self.assertIn("komprimerede sensor", text)
 
 
 if __name__ == "__main__":

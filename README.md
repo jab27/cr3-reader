@@ -13,7 +13,7 @@ py -3 -m venv .venv
 
 ## Brug
 
-Metadata for det synlige Bayer-felt:
+Metadata for det synlige Bayer-felt, og en liste over filens øvrige sektioner:
 
 ```powershell
 .venv\Scripts\python -m cr3read foto.CR3

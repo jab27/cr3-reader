@@ -1,0 +1,17 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "cr3read",
+            "type": "debugpy",
+            "request": "launch",
+            "module": "cr3read",
+            "args": ["TestImages/_38A5551.CR3", "--show"],
+            "python": "${workspaceFolder}/.venv/Scripts/python.exe",
+            "cwd": "${workspaceFolder}",
+            "console": "internalConsole",
+            "justMyCode": true,
+            "debugAdapterPath": "${workspaceFolder}/.venv/Lib/site-packages/debugpy/adapter"
+        }
+    ]
+}

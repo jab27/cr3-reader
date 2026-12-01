@@ -5,6 +5,7 @@ description = "Read Canon CR3 files as unpacked 16-bit Bayer sensor data."
 requires-python = ">=3.11"
 dependencies = [
     "numpy>=1.26",
+    "pillow>=10",
     "rawpy>=0.28",
 ]
 

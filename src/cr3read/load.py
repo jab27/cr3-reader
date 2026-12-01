@@ -11,6 +11,14 @@ import rawpy
 
 
 @dataclass(frozen=True)
+class ColorPlane:
+    """One color from the Bayer mosaic, in its own half-resolution array."""
+
+    name: str
+    pixels: np.ndarray
+
+
+@dataclass(frozen=True)
 class RawFrame:
     """Visible sensor pixels and the camera values needed to interpret them.
 
@@ -24,6 +32,26 @@ class RawFrame:
     black_level: tuple[int, int, int, int]
     white_level: int
     white_balance: tuple[float, float, float, float]
+
+
+def color_planes(frame: RawFrame) -> tuple[ColorPlane, ColorPlane, ColorPlane, ColorPlane]:
+    """Split the mosaic into its four colors, row by row.
+
+    For ``RGGB`` the order is red, green on the red rows, green on the blue
+    rows, then blue. Each array is a view of ``frame.bayer``.
+    """
+    if len(frame.pattern) != 4:
+        raise ValueError(f"expected a 2x2 pattern, got {frame.pattern!r}")
+    cuts = (
+        (slice(0, None, 2), slice(0, None, 2)),
+        (slice(0, None, 2), slice(1, None, 2)),
+        (slice(1, None, 2), slice(0, None, 2)),
+        (slice(1, None, 2), slice(1, None, 2)),
+    )
+    return tuple(
+        ColorPlane(letter, frame.bayer[rows, cols])
+        for letter, (rows, cols) in zip(frame.pattern, cuts, strict=True)
+    )
 
 
 def bayer_pattern(channel_order: str, raw_pattern: np.ndarray) -> str:
