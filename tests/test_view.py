@@ -16,14 +16,16 @@ from cr3read.color import (
     _PROPHOTO_TO_XYZ,
     camera_histograms,
     clip_mask,
+    display_codes,
     format_readout,
     linear_colorspace,
     mean_values,
     raw_collage,
     raw_histograms,
 )
-from cr3read.container import read_contents
-from cr3read.load import RawFrame
+from cr3read.container import format_contents, read_contents
+from cr3read.info import format_frame, read_metadata
+from cr3read.load import RawFrame, load_cr3
 from cr3read.views import image_views
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -97,11 +99,17 @@ class HistogramTests(unittest.TestCase):
         self.assertEqual(int(partial[1][1].sum()), 1)
         self.assertEqual(int(partial[0][1].sum()), 1)
 
-    def test_camera_histogram_uses_half_resolution(self) -> None:
-        bayer = np.arange(16, dtype=np.uint16).reshape(4, 4)
-        charts = camera_histograms(_frame(bayer), (0, 0, 1, 1))
+    def test_colorspace_histogram_uses_display_scale(self) -> None:
+        linear = np.array([[[0.18, -0.2, 1.5]]], dtype=np.float32)
+        codes = display_codes(linear, "sRGB")
+        charts = camera_histograms(codes)
+        red_bin = int(codes[0, 0, 0])
+        self.assertGreater(red_bin, 80)
+        self.assertLess(red_bin, 170)
         self.assertEqual([name for name, _counts in charts], ["Alle", "Rød", "Grøn", "Blå"])
-        self.assertEqual(int(charts[1][1].sum()), 1)
+        self.assertEqual(int(charts[1][1][red_bin]), 1)
+        self.assertEqual(int(charts[2][1][0]), 1)
+        self.assertEqual(int(charts[3][1][255]), 1)
         self.assertEqual(int(charts[0][1].sum()), 3)
 
 
@@ -116,19 +124,19 @@ class ReadoutTests(unittest.TestCase):
         )
         self.assertEqual(
             format_readout("jpeg", (1, 0), image[0, 1]),
-            "1, 0   R 70  G 80  B 90",
+            ("1, 0", "R 70  G 80  B 90"),
         )
         mean = mean_values(image, (0, 0, 2, 1))
         self.assertEqual(
             format_readout("jpeg", (0, 0, 2, 1), mean),
-            "0, 0 – 2, 1   R 40.0  G 50.0  B 60.0",
+            ("[(0, 0) - (2, 1)]", "R 40.0  G 50.0  B 60.0"),
         )
 
-    def test_colorspace_values_keep_clipping(self) -> None:
-        self.assertEqual(
-            format_readout("camera", (3, 4), np.array([0.5, -0.1, 1.2])),
-            "3, 4   R 0.500  G -0.100  B 1.200",
-        )
+    def test_colorspace_values_stay_inside_byte_range(self) -> None:
+        place, colors = format_readout("camera", (3, 4), np.array([0.5, -0.1, 1.2]))
+        red = int(np.rint((0.5 ** (1 / 2.2)) * 255))
+        self.assertEqual(place, "3, 4")
+        self.assertEqual(colors, f"R {red}  G 0  B 255")
 
     def test_raw_pixel_and_region_average(self) -> None:
         frame = _frame(np.arange(16, dtype=np.uint16).reshape(4, 4), white=15)
@@ -137,17 +145,33 @@ class ReadoutTests(unittest.TestCase):
         self.assertEqual(int(sensor[0, 2]), 1)
         self.assertEqual(
             format_readout("raw", (2, 0), rgb[0, 2], float(sensor[0, 2])),
-            "2, 0   R 0  G 17  B 0   sensor 1",
+            ("2, 0", "R 0  G 17  B 0   sensor 1"),
         )
         mean_rgb = mean_values(rgb, (0, 0, 2, 2))
         mean_sensor = float(mean_values(sensor, (0, 0, 2, 2))[0])
         self.assertEqual(
             format_readout("raw", (0, 0, 2, 2), mean_rgb, mean_sensor),
-            "0, 0 – 2, 2   R 85.0  G 0.0  B 0.0   sensor 5.0",
+            ("[(0, 0) - (2, 2)]", "R 85.0  G 0.0  B 0.0   sensor 5.0"),
         )
         toned, same_sensor = raw_collage(frame, gamma=True)
         self.assertFalse(np.array_equal(toned[0, 2], rgb[0, 2]))
         self.assertEqual(int(same_sensor[0, 2]), int(sensor[0, 2]))
+
+
+class InformationTests(unittest.TestCase):
+    def test_pages_for_local_cr3(self) -> None:
+        path = IMAGES / "_38A5551.CR3"
+        frame = load_cr3(path)
+        contents = read_contents(path)
+        self.assertIn("indhold:", format_contents(contents))
+        self.assertIn("mønster:", format_frame(frame))
+        rows = read_metadata(path)
+        model = next(row for row in rows if row.identifier == "CMT1:272")
+        self.assertEqual(model.description, "Kameramodel")
+        self.assertTrue(model.value)
+        exposure = next(row for row in rows if row.identifier == "CMT2:33434")
+        self.assertEqual(exposure.description, "Lukkertid")
+        self.assertTrue(any(not row.identifier.startswith("CMT") for row in rows))
 
 
 class OpenPathTests(unittest.TestCase):

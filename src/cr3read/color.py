@@ -138,10 +138,18 @@ def clip_mask(linear: np.ndarray) -> np.ndarray:
 
 def encode_display(linear: np.ndarray, space: str) -> np.ndarray:
     """Gamma-encode a linear color image into 8-bit RGB, clipping into 0–1 first."""
+    return np.clip(display_codes(linear, space), 0, 255).astype(np.uint8)
+
+
+def display_codes(linear: np.ndarray, space: str) -> np.ndarray:
+    """Color-space channel as an integer from 0 to 255 after that space's gamma.
+
+    Values below 0 become 0 and values above 1 become 255.
+    """
     gamma = 1.8 if space == "ProPhoto RGB" else 2.2
     shown = np.clip(np.asarray(linear, dtype=np.float32), 0, 1)
     shown = np.power(shown, 1.0 / gamma)
-    return (shown * 255).astype(np.uint8)
+    return np.rint(shown * 255).astype(np.int32)
 
 
 def paint_clip(display: np.ndarray, mask: np.ndarray) -> np.ndarray:
@@ -203,42 +211,20 @@ def raw_histograms(
     return (("Alle", _counts(combined, low, frame.white_level)), *series)
 
 
-def camera_histograms(
-    frame: RawFrame, rect: tuple[float, float, float, float] | None = None
-) -> tuple[tuple[str, np.ndarray], ...]:
-    """Four histograms of the half-resolution sensor codes: all, red, green, blue.
+def camera_histograms(codes: np.ndarray) -> tuple[tuple[str, np.ndarray], ...]:
+    """Four histograms of 0–255 color-space codes: all pixels, red, green, and blue.
 
-    Green is the mean of the two green planes. White balance and color space
-    are not applied, so the bars stay between black level and white level.
-    ``rect`` uses coordinates in that half-resolution image.
+    ``codes`` is height × width × 3. A channel that was outside 0–1 is already
+    stored as 0 or 255, so it lands in an end bin.
     """
-    planes = color_planes(frame)
-    height = min(plane.pixels.shape[0] for plane in planes)
-    width = min(plane.pixels.shape[1] for plane in planes)
-    samples = {letter: [] for letter in "RGB"}
-    for plane in planes:
-        values = _crop(plane.pixels[:height, :width], rect, 0, 0)
-        if values.size:
-            samples[plane.name].append(values.astype(np.float32))
-    red = _stack(samples["R"])
-    blue = _stack(samples["B"])
-    greens = samples["G"]
-    if len(greens) == 2 and greens[0].shape == greens[1].shape:
-        green = (greens[0] + greens[1]) / 2
-    else:
-        green = _stack(greens)
-    low = min(frame.black_level)
-    high = frame.white_level
-    combined = [channel for channel in (red, green, blue) if channel.size]
-    everything = (
-        np.concatenate([channel.ravel() for channel in combined]) if combined else np.array([])
-    )
-    return (
-        ("Alle", _counts(everything, low, high)),
-        ("Rød", _counts(red, low, high)),
-        ("Grøn", _counts(green, low, high)),
-        ("Blå", _counts(blue, low, high)),
-    )
+    values = np.asarray(codes)
+    if values.size == 0:
+        empty = _counts(np.array([]), 0, 256)
+        return tuple((name, empty) for name in ("Alle", "Rød", "Grøn", "Blå"))
+    channels = [values[..., index].ravel() for index in range(values.shape[-1])]
+    everything = np.concatenate(channels)
+    named = ("Alle", "Rød", "Grøn", "Blå")
+    return tuple((name, _counts(channel, 0, 256)) for name, channel in zip(named, (everything, *channels), strict=True))
 
 
 def mean_values(image: np.ndarray, rect: tuple[float, float, float, float]) -> np.ndarray:
@@ -272,30 +258,38 @@ def pixel_bounds(
     return x0, y0, x1, y1
 
 
+def format_position(position: tuple[int, int] | tuple[int, int, int, int]) -> str:
+    """Cursor ``X, Y``, or a selection ``[(startX, startY) - (slutX, slutY)]``."""
+    if len(position) == 4:
+        x0, y0, x1, y1 = position
+        return f"[({x0}, {y0}) - ({x1}, {y1})]"
+    x, y = position
+    return f"{x}, {y}"
+
+
 def format_readout(
     kind: str,
     position: tuple[int, int] | tuple[int, int, int, int],
     rgb: np.ndarray,
     sensor: float | None = None,
-) -> str:
-    """One line for the pixel under the mouse, or the average of a rectangle."""
-    if len(position) == 4:
-        x0, y0, x1, y1 = position
-        place = f"{x0}, {y0} – {x1}, {y1}"
-        averaged = True
-    else:
-        x, y = position
-        place = f"{x}, {y}"
-        averaged = False
+    space: str = "sRGB",
+) -> tuple[str, str]:
+    """Place and color text for the pixel under the mouse, or a rectangle's average.
+
+    The color part is shown centered. For the picture built from the raw file it
+    is the selected color space on a 0–255 scale.
+    """
+    averaged = len(position) == 4
     if kind == "jpeg":
         colors = _jpeg_text(rgb, averaged)
     elif kind == "camera":
-        colors = f"R {rgb[0]:.3f}  G {rgb[1]:.3f}  B {rgb[2]:.3f}"
+        codes = display_codes(np.asarray(rgb, dtype=np.float64), space)
+        colors = f"R {int(codes[0])}  G {int(codes[1])}  B {int(codes[2])}"
     else:
         colors = _jpeg_text(rgb, averaged)
         if sensor is not None:
             colors = f"{colors}   sensor {_sensor_text(sensor, averaged)}"
-    return f"{place}   {colors}"
+    return format_position(position), colors
 
 
 def _jpeg_text(rgb: np.ndarray, averaged: bool) -> str:
@@ -350,8 +344,3 @@ def _counts(values: np.ndarray, low: float, high: float) -> np.ndarray:
     counts, _edges = np.histogram(np.asarray(values).ravel(), bins=_BINS, range=(low, high))
     return counts
 
-
-def _stack(parts: list[np.ndarray]) -> np.ndarray:
-    if not parts:
-        return np.array([], dtype=np.float32)
-    return np.concatenate([part.ravel() for part in parts])

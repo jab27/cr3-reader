@@ -8,6 +8,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox
 
 import numpy as np
+import tkinter.ttk as ttk
 from PIL import Image, ImageTk
 
 from cr3read.color import (
@@ -16,15 +17,17 @@ from cr3read.color import (
     camera_linear,
     camera_to_xyz_matrix,
     clip_mask,
+    display_codes,
     encode_display,
+    format_position,
     format_readout,
     linear_colorspace,
     paint_clip,
     pixel_bounds,
     raw_collage,
-    raw_histograms,
 )
-from cr3read.container import ContentItem, read_contents
+from cr3read.container import ContentItem, format_contents, read_contents
+from cr3read.info import format_frame, read_metadata
 from cr3read.load import RawFrame, load_cr3
 from cr3read.views import ImageView, image_views
 
@@ -89,6 +92,7 @@ class _Viewer:
         self._shift_down = False
         self.photo = None
         self.histogram_window = None
+        self.info_window = None
         self.root.title(self.path.name)
         self._build()
         self._show_current()
@@ -127,6 +131,7 @@ class _Viewer:
         self.clip_button.pack(side=tk.LEFT, padx=4)
         self.histogram_button = tk.Button(tools, text="Histogram", command=self._open_histogram)
         self.histogram_button.pack(side=tk.LEFT, padx=4)
+        tk.Button(tools, text="Information", command=self._open_info).pack(side=tk.LEFT, padx=4)
         tk.Button(tools, text="1:1", command=self._one_to_one).pack(side=tk.LEFT, padx=2)
         tk.Button(tools, text="Tilpas", command=self._fit).pack(side=tk.LEFT, padx=2)
 
@@ -140,8 +145,16 @@ class _Viewer:
         self.canvas.pack(fill=tk.BOTH, expand=True)
         self.resolution = tk.Label(self.root, anchor="w")
         self.resolution.pack(fill=tk.X, padx=8)
-        self.readout = tk.Label(self.root, anchor="w")
-        self.readout.pack(fill=tk.X, padx=8, pady=(0, 6))
+        status = tk.Frame(self.root)
+        status.pack(fill=tk.X, padx=8, pady=(0, 6))
+        status.columnconfigure(0, weight=1, uniform="status")
+        status.columnconfigure(1, weight=1, uniform="status")
+        status.columnconfigure(2, weight=1, uniform="status")
+        self.place_label = tk.Label(status, anchor="w")
+        self.place_label.grid(row=0, column=0, sticky="ew")
+        self.color_label = tk.Label(status, anchor="center")
+        self.color_label.grid(row=0, column=1, sticky="ew")
+        tk.Label(status).grid(row=0, column=2, sticky="ew")
 
         self.canvas.bind("<MouseWheel>", self._wheel)
         self.canvas.bind("<Button-4>", lambda event: self._wheel_step(event, _WHEEL))
@@ -181,7 +194,7 @@ class _Viewer:
         self.fitted = True
         self._show_current()
         self._refresh_histogram()
-        self.readout.config(text="")
+        self._set_readout("", "")
 
     def _open(self) -> None:
         if self.pick_path is not None:
@@ -215,7 +228,8 @@ class _Viewer:
         self.fitted = True
         self._show_current()
         self._refresh_histogram()
-        self.readout.config(text="")
+        self._refresh_info()
+        self._set_readout("", "")
         if self.on_loaded is not None:
             self.on_loaded(self.path, self.frame, self.contents)
 
@@ -261,6 +275,7 @@ class _Viewer:
         self._refresh_display()
         self._render()
         self._show_readout()
+        self._refresh_histogram()
 
     def _update_buttons(self) -> None:
         key = self.views[self.index].key
@@ -269,7 +284,7 @@ class _Viewer:
         for button in self.space_buttons:
             button.config(state=color_state)
         self.clip_button.config(state=color_state)
-        self.histogram_button.config(state=tk.NORMAL if key in ("raw", "camera") else tk.DISABLED)
+        self.histogram_button.config(state=tk.NORMAL if key == "camera" else tk.DISABLED)
         for index, button in enumerate(self.view_buttons):
             button.config(relief=tk.SUNKEN if index == self.index else tk.RAISED)
         view = self.views[self.index]
@@ -386,28 +401,32 @@ class _Viewer:
         if self.selection is not None or self._drag is not None:
             return
         image_x, image_y = self._to_image(event.x, event.y)
-        self.readout.config(text=self._pixel_text(image_x, image_y))
+        self._set_readout(*self._pixel_text(image_x, image_y))
 
     def _clear_selection(self, _event=None) -> None:
         self.selection = None
         self._region_text = None
         self._render()
-        self.readout.config(text="")
+        self._set_readout("", "")
         self._refresh_histogram()
+
+    def _set_readout(self, place: str, colors: str) -> None:
+        self.place_label.config(text=place)
+        self.color_label.config(text=colors)
 
     def _show_readout(self) -> None:
         if self.selection is None:
             return
         if self._region_text is None:
             self._region_text = self._region_readout()
-        self.readout.config(text=self._region_text)
+        self._set_readout(*self._region_text)
 
-    def _pixel_text(self, x: float, y: float) -> str:
+    def _pixel_text(self, x: float, y: float) -> tuple[str, str]:
         ix = int(np.floor(x))
         iy = int(np.floor(y))
         height, width = self.display.shape[:2]
         if ix < 0 or iy < 0 or ix >= width or iy >= height:
-            return ""
+            return "", ""
         kind = self.views[self.index].key
         if kind == "camera":
             rgb = linear_colorspace(
@@ -415,16 +434,16 @@ class _Viewer:
                 self.cam_to_xyz,
                 self.space_var.get(),
             )
-            return format_readout("camera", (ix, iy), rgb)
+            return format_readout("camera", (ix, iy), rgb, space=self.space_var.get())
         if kind == "raw":
             return format_readout("raw", (ix, iy), self.display[iy, ix], float(self.sensor[iy, ix]))
         return format_readout("jpeg", (ix, iy), self.display[iy, ix])
 
-    def _region_readout(self) -> str:
+    def _region_readout(self) -> tuple[str, str]:
         height, width = self.display.shape[:2]
         bounds = pixel_bounds(self.selection, height, width)
         if bounds is None:
-            return ""
+            return "", ""
         x0, y0, x1, y1 = bounds
         kind = self.views[self.index].key
         if kind == "camera":
@@ -434,7 +453,7 @@ class _Viewer:
                 self.space_var.get(),
             )
             rgb = np.asarray(linear, dtype=np.float64).reshape(-1, 3).mean(axis=0)
-            return format_readout("camera", bounds, rgb)
+            return format_readout("camera", bounds, rgb, space=self.space_var.get())
         rgb = self.display[y0:y1, x0:x1].reshape(-1, 3).mean(axis=0)
         sensor = float(self.sensor[y0:y1, x0:x1].mean()) if kind == "raw" else None
         return format_readout(kind, bounds, rgb, sensor)
@@ -482,12 +501,19 @@ class _Viewer:
         return canvas
 
     def current_histograms(self):
-        key = self.views[self.index].key
-        if key == "raw":
-            return raw_histograms(self.frame, self.selection)
-        if key == "camera":
-            return camera_histograms(self.frame, self.selection)
-        return ()
+        if self.views[self.index].key != "camera" or self.camera_linear is None:
+            return ()
+        image = self.camera_linear
+        if self.selection is not None:
+            bounds = pixel_bounds(self.selection, image.shape[0], image.shape[1])
+            if bounds is None:
+                image = image[0:0]
+            else:
+                x0, y0, x1, y1 = bounds
+                image = image[y0:y1, x0:x1]
+        space = self.space_var.get()
+        linear = linear_colorspace(image, self.cam_to_xyz, space)
+        return camera_histograms(display_codes(linear, space))
 
     def selection_label(self) -> str:
         if self.selection is None:
@@ -496,11 +522,10 @@ class _Viewer:
         bounds = pixel_bounds(self.selection, height, width)
         if bounds is None:
             return "Hele billedet"
-        x0, y0, x1, y1 = bounds
-        return f"{x0}, {y0} – {x1}, {y1}"
+        return format_position(bounds)
 
     def _open_histogram(self) -> None:
-        if self.views[self.index].key not in ("raw", "camera"):
+        if self.views[self.index].key != "camera":
             return
         if self.histogram_window is not None:
             self.histogram_window.top.lift()
@@ -511,6 +536,17 @@ class _Viewer:
     def _refresh_histogram(self) -> None:
         if self.histogram_window is not None:
             self.histogram_window.refresh()
+
+    def _open_info(self) -> None:
+        if self.info_window is not None:
+            self.info_window.top.lift()
+            self.info_window.refresh()
+            return
+        self.info_window = _InfoWindow(self)
+
+    def _refresh_info(self) -> None:
+        if self.info_window is not None:
+            self.info_window.refresh()
 
 
 class _HistogramWindow:
@@ -536,7 +572,7 @@ class _HistogramWindow:
         charts = self.viewer.current_histograms()
         self.status.config(text=self.viewer.selection_label())
         if not charts:
-            tk.Label(self.body, text="Histogram findes kun for råbilledet.").pack(padx=8, pady=8)
+            tk.Label(self.body, text="Histogram findes kun for billedet fra råfilen.").pack(padx=8, pady=8)
             return
         for title, counts in charts:
             tk.Label(self.body, text=title, anchor="w").pack(fill=tk.X, padx=8)
@@ -547,6 +583,69 @@ class _HistogramWindow:
     def close(self) -> None:
         self.top.destroy()
         self.viewer.histogram_window = None
+
+
+class _InfoWindow:
+    def __init__(self, viewer: _Viewer) -> None:
+        self.viewer = viewer
+        self.top = tk.Toplevel(viewer.root)
+        self.top.protocol("WM_DELETE_WINDOW", self.close)
+        notebook = ttk.Notebook(self.top)
+        notebook.pack(fill=tk.BOTH, expand=True)
+        self.file_text = _scroll_text(notebook)
+        self.raw_text = _scroll_text(notebook)
+        notebook.add(self.file_text.master, text="Filindhold")
+        notebook.add(self.raw_text.master, text="Råbillede")
+        meta = tk.Frame(notebook)
+        columns = ("identifier", "description", "value")
+        self.table = ttk.Treeview(meta, columns=columns, show="headings")
+        self.table.heading("identifier", text="Identifikator")
+        self.table.heading("description", text="Beskrivelse")
+        self.table.heading("value", text="Værdi")
+        self.table.column("identifier", width=160, stretch=False)
+        self.table.column("description", width=220, stretch=False)
+        self.table.column("value", width=360, stretch=True)
+        scroll = ttk.Scrollbar(meta, orient=tk.VERTICAL, command=self.table.yview)
+        self.table.configure(yscrollcommand=scroll.set)
+        self.table.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        notebook.add(meta, text="Metadata")
+        self.top.geometry("780x480")
+        self.refresh()
+
+    def refresh(self) -> None:
+        self.top.title(self.viewer.path.name)
+        _set_text(self.file_text, format_contents(self.viewer.contents))
+        _set_text(self.raw_text, format_frame(self.viewer.frame))
+        self.table.delete(*self.table.get_children())
+        for index, row in enumerate(read_metadata(self.viewer.path)):
+            self.table.insert(
+                "",
+                tk.END,
+                iid=str(index),
+                values=(row.identifier, row.description, row.value),
+            )
+
+    def close(self) -> None:
+        self.top.destroy()
+        self.viewer.info_window = None
+
+
+def _scroll_text(notebook: ttk.Notebook) -> tk.Text:
+    frame = tk.Frame(notebook)
+    text = tk.Text(frame, wrap=tk.NONE, font="TkFixedFont")
+    scroll = ttk.Scrollbar(frame, orient=tk.VERTICAL, command=text.yview)
+    text.configure(yscrollcommand=scroll.set)
+    text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+    scroll.pack(side=tk.RIGHT, fill=tk.Y)
+    return text
+
+
+def _set_text(widget: tk.Text, value: str) -> None:
+    widget.configure(state=tk.NORMAL)
+    widget.delete("1.0", tk.END)
+    widget.insert("1.0", value)
+    widget.configure(state=tk.DISABLED)
 
 
 def _matching_index(views: tuple[ImageView, ...], previous: ImageView, index: int) -> int:
