@@ -79,6 +79,8 @@ class LoadCr3Tests(unittest.TestCase):
                 self.assertEqual(frame.black_level, (512, 512, 512, 512))
                 self.assertEqual(frame.white_level, 16383)
                 self.assertEqual(frame.white_balance, expected["white_balance"])
+                self.assertEqual(frame.rgb_xyz_matrix.shape, (4, 3))
+                self.assertGreater(float(np.abs(frame.rgb_xyz_matrix[:3]).sum()), 0.0)
                 self.assertEqual(int(frame.bayer.min()), expected["minimum"])
                 self.assertEqual(int(frame.bayer.max()), 16383)
 

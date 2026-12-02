@@ -9,7 +9,7 @@ import numpy as np
 
 from cr3read.container import format_contents, read_contents
 from cr3read.load import RawFrame, load_cr3
-from cr3read.show import show_planes
+from cr3read.show import ask_cr3_path, show_images
 
 
 def format_frame(frame: RawFrame) -> str:
@@ -29,28 +29,48 @@ def format_frame(frame: RawFrame) -> str:
     )
 
 
-def main(argv: list[str] | None = None) -> None:
+def main(argv: list[str] | None = None, pick_path=None) -> None:
     parser = argparse.ArgumentParser(
         description="Læs synlige Bayer-pixels fra en Canon CR3-fil."
     )
-    parser.add_argument("path", type=Path, help="Sti til en .CR3-fil")
+    parser.add_argument(
+        "path",
+        nargs="?",
+        type=Path,
+        help="Sti til en .CR3-fil. Udelades den, åbnes en filvælger.",
+    )
     parser.add_argument("--npy", type=Path, help="Gem Bayer-arrayet som .npy")
     parser.add_argument(
         "--show",
         action="store_true",
-        help="Vis de fire farveudsnit i et vindue",
+        help="Vis billederne i et vindue",
     )
     args = parser.parse_args(argv)
+    if args.npy is not None and args.path is None:
+        parser.error("--npy kræver en sti")
 
-    frame = load_cr3(args.path)
-    contents = read_contents(args.path)
+    path = args.path
+    show = args.show
+    if path is None:
+        chosen = (pick_path or ask_cr3_path)()
+        if not chosen:
+            return
+        path = Path(chosen)
+        show = True
+
+    frame = load_cr3(path)
+    contents = read_contents(path)
+    _report(path, frame, contents)
+    if args.npy is not None:
+        np.save(args.npy, frame.bayer)
+    if show:
+        show_images(path, frame, contents, pick_path=pick_path, on_loaded=_report)
+
+
+def _report(path: Path, frame: RawFrame, contents) -> None:
     print(format_frame(frame))
     print()
     print(format_contents(contents))
-    if args.npy is not None:
-        np.save(args.npy, frame.bayer)
-    if args.show:
-        show_planes(frame, args.path.name, contents)
 
 
 if __name__ == "__main__":
