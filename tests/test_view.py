@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import tkinter as tk
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -20,12 +21,14 @@ from cr3read.color import (
     format_readout,
     linear_colorspace,
     mean_values,
+    nearest_linear,
     raw_collage,
     raw_histograms,
 )
 from cr3read.container import format_contents, read_contents
 from cr3read.info import format_frame, read_metadata
 from cr3read.load import RawFrame, load_cr3
+from cr3read.show import _Viewer, clockwise, rotate_tiles
 from cr3read.views import image_views
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -47,8 +50,10 @@ class ViewListTests(unittest.TestCase):
     def test_raw_color_and_three_jpegs(self) -> None:
         views = image_views(read_contents(IMAGES / "_38A5551.CR3"))
         self.assertEqual([view.key for view in views], ["raw", "camera", "jpeg", "jpeg", "jpeg"])
-        self.assertEqual(views[0].label, "Rå sensor")
-        self.assertEqual(views[1].label, "Fra råfilen")
+        self.assertEqual(
+            [view.label for view in views],
+            ["Bayer-Data", "RAW", "JPEG Mini", "JPEG Mellem", "JPEG Fuld"],
+        )
         self.assertEqual(
             [(view.width, view.height) for view in views[2:]],
             [(160, 120), (1620, 1080), (8192, 5464)],
@@ -171,7 +176,98 @@ class InformationTests(unittest.TestCase):
         self.assertTrue(model.value)
         exposure = next(row for row in rows if row.identifier == "CMT2:33434")
         self.assertEqual(exposure.description, "Lukkertid")
+        self.assertEqual(
+            next(row for row in rows if row.identifier == "CMT2:36880").description,
+            "Tidsforskydning",
+        )
+        self.assertEqual(
+            next(row for row in rows if row.identifier == "CMT3:149").description,
+            "Objektiv",
+        )
         self.assertTrue(any(not row.identifier.startswith("CMT") for row in rows))
+
+    def test_clockwise_quarter_turn(self) -> None:
+        image = np.array([[1, 2], [3, 4]])
+        np.testing.assert_array_equal(clockwise(image, 1), [[3, 1], [4, 2]])
+        np.testing.assert_array_equal(clockwise(image, 4), image)
+
+    def test_tiles_keep_their_corners(self) -> None:
+        image = np.arange(24).reshape(4, 6)
+        turned = rotate_tiles(image, 1)
+        self.assertEqual(turned.shape, (6, 4))
+        np.testing.assert_array_equal(turned[:3, :2], clockwise(image[:2, :3], 1))
+        np.testing.assert_array_equal(turned[:3, 2:], clockwise(image[:2, 3:], 1))
+        np.testing.assert_array_equal(rotate_tiles(image, 4), image)
+
+    def test_nearest_keeps_the_mosaic_shape(self) -> None:
+        frame = RawFrame(
+            np.array([[10, 20], [30, 40]], dtype=np.uint16),
+            "RGGB",
+            "RGBG",
+            (0, 0, 0, 0),
+            40,
+            (1.0, 1.0, 1.0, 1.0),
+        )
+        rgb = nearest_linear(frame)
+        self.assertEqual(rgb.shape, (2, 2, 3))
+        self.assertAlmostEqual(float(rgb[0, 0, 0]), 0.25)
+        self.assertAlmostEqual(float(rgb[0, 0, 1]), 0.5)
+
+
+class SizeTests(unittest.TestCase):
+    def test_demosaic_updates_the_size_text(self) -> None:
+        frame = RawFrame(
+            np.array([[10, 20], [30, 40]], dtype=np.uint16),
+            "RGGB",
+            "RGBG",
+            (0, 0, 0, 0),
+            40,
+            (1.0, 1.0, 1.0, 1.0),
+            np.eye(4, 3),
+        )
+        root = tk.Tk()
+        viewer = _Viewer(root, IMAGES / "_38A5551.CR3", frame, (), None, None)
+        root.update()
+        self.assertNotIn("1:1", viewer.zoom_combo.cget("values"))
+        viewer.notebook.select(1)
+        root.update()
+        self.assertEqual(viewer.resolution.cget("text"), "1 x 1")
+        viewer.demo_var.set("Nærmeste nabo")
+        viewer._change_demo()
+        self.assertEqual(viewer.resolution.cget("text"), "2 x 2")
+        root.destroy()
+
+
+class WindowTests(unittest.TestCase):
+    def test_tools_follow_the_tab_and_mini_histogram(self) -> None:
+        path = IMAGES / "_38A5551.CR3"
+        root = tk.Tk()
+        viewer = _Viewer(root, path, load_cr3(path), read_contents(path), None, None)
+        root.update()
+        self.assertTrue(viewer.gamma_button.winfo_ismapped())
+        self.assertFalse(viewer.space_combo.winfo_ismapped())
+        self.assertEqual(viewer.mini.find_all(), ())
+        before = viewer.display
+        tile_h, tile_w = before.shape[0] // 2, before.shape[1] // 2
+        viewer._rotate()
+        np.testing.assert_array_equal(
+            viewer.display[:tile_w, :tile_h],
+            clockwise(before[:tile_h, :tile_w], 1),
+        )
+        viewer.notebook.select(1)
+        root.update()
+        self.assertEqual(viewer.views[viewer.index].key, "camera")
+        self.assertTrue(viewer.space_combo.winfo_ismapped())
+        self.assertTrue(viewer.demo_combo.winfo_ismapped())
+        self.assertFalse(viewer.gamma_button.winfo_ismapped())
+        self.assertTrue(viewer.mini.find_all())
+        names = [viewer.notebook.tab(tab, "text") for tab in viewer.notebook.tabs()]
+        viewer.notebook.select(names.index("Råbillede"))
+        root.update()
+        self.assertEqual(viewer.notebook.tab(viewer.notebook.select(), "text"), "Råbillede")
+        self.assertFalse(viewer.rotate_button.winfo_ismapped())
+        self.assertEqual(str(viewer.zoom_combo.cget("state")), "disabled")
+        root.destroy()
 
 
 class OpenPathTests(unittest.TestCase):

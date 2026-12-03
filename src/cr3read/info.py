@@ -69,6 +69,37 @@ _TIFF_DESCRIPTION = {
     41728: "Filkilde",
     41729: "Motivkategori",
     42240: "Gamma",
+    36880: "Tidsforskydning",
+    36881: "Tidsforskydning ved optagelse",
+    36882: "Tidsforskydning ved digitalisering",
+    37510: "Brugerkommentar",
+    37520: "Sekundbrøk",
+    37521: "Sekundbrøk ved optagelse",
+    37522: "Sekundbrøk ved digitalisering",
+    42032: "Ejernavn",
+}
+
+# Canon maker-note tags, named from the ExifTool field list for these CR3 files.
+_CANON_DESCRIPTION = {
+    1: "Kameraindstillinger",
+    2: "Brændvidde",
+    3: "Blitzoplysninger",
+    4: "Optagelsesoplysninger",
+    6: "Billedtype",
+    7: "Firmware",
+    9: "Ejernavn",
+    16: "Kameramodel-id",
+    19: "Miniatureområde",
+    38: "Fokusoplysninger",
+    40: "Billed-id",
+    149: "Objektiv",
+    150: "Internt serienummer",
+    151: "Støvfjernelse",
+    152: "Beskæring",
+    154: "Billedmål",
+    160: "Tonekurve",
+    170: "Målt RGGB",
+    224: "Sensoroplysninger",
 }
 
 _XMP_DESCRIPTION = {
@@ -154,12 +185,9 @@ def read_metadata(path: str | Path) -> tuple[MetadataRow, ...]:
 
 
 def _tiff_description(box: str, tag: int) -> str:
-    known = _TIFF_DESCRIPTION.get(tag)
-    if known is not None and box not in _CANON_BOXES:
-        return known
     if box in _CANON_BOXES:
-        return "Canon-felt"
-    return known or "EXIF-felt"
+        return _CANON_DESCRIPTION.get(tag, "Canon-felt")
+    return _TIFF_DESCRIPTION.get(tag, "EXIF-felt")
 
 
 def _tiff_blobs(data: bytes) -> list[tuple[str, bytes]]:

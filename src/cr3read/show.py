@@ -12,16 +12,19 @@ import tkinter.ttk as ttk
 from PIL import Image, ImageTk
 
 from cr3read.color import (
+    DEMOSAIC,
     SPACES,
     camera_histograms,
     camera_linear,
     camera_to_xyz_matrix,
     clip_mask,
+    demosaic_linear,
     display_codes,
     encode_display,
     format_position,
     format_readout,
     linear_colorspace,
+    nearest_linear,
     paint_clip,
     pixel_bounds,
     raw_collage,
@@ -35,6 +38,68 @@ _CANVAS = (960, 640)
 _ZOOM_MIN = 0.02
 _ZOOM_MAX = 32.0
 _WHEEL = 1.1
+_BG = "#1e1e1e"
+_FG = "#e6e6e6"
+_PANEL = "#2a2a2a"
+_INFO_TABS = ("Filindhold", "Råbillede", "Metadata")
+_ZOOM_CHOICES = ("10 %", "25 %", "50 %", "100 %", "Fit")
+_ZOOM_SCALE = {"10 %": 0.10, "25 %": 0.25, "50 %": 0.50, "100 %": 1.0}
+
+
+def clockwise(image: np.ndarray | None, turns: int):
+    """Rotate an array clockwise by ``turns`` quarter-turns."""
+    if image is None or turns % 4 == 0:
+        return image
+    return np.rot90(image, -turns)
+
+
+def rotate_tiles(image: np.ndarray | None, turns: int):
+    """Rotate each quadrant of a 2×2 grid clockwise, keeping its corner."""
+    if image is None or turns % 4 == 0:
+        return image
+    height, width = image.shape[:2]
+    tile_h, tile_w = height // 2, width // 2
+    sample = clockwise(image[:tile_h, :tile_w], turns)
+    new_h, new_w = sample.shape[:2]
+    out = np.empty((new_h * 2, new_w * 2) + image.shape[2:], dtype=image.dtype)
+    for row in (0, 1):
+        for col in (0, 1):
+            tile = image[row * tile_h : (row + 1) * tile_h, col * tile_w : (col + 1) * tile_w]
+            out[row * new_h : (row + 1) * new_h, col * new_w : (col + 1) * new_w] = clockwise(tile, turns)
+    return out
+
+
+def _apply_dark(root: tk.Misc) -> None:
+    style = ttk.Style(root)
+    style.theme_use("clam")
+    style.configure(".", background=_BG, foreground=_FG, fieldbackground=_PANEL)
+    style.configure("TFrame", background=_BG)
+    style.configure("TLabel", background=_BG, foreground=_FG)
+    style.configure("TButton", background=_PANEL, foreground=_FG, padding=(8, 3))
+    style.configure("TCheckbutton", background=_BG, foreground=_FG)
+    style.configure("TRadiobutton", background=_BG, foreground=_FG)
+    style.configure("TNotebook", background=_BG, borderwidth=0)
+    style.configure("TNotebook.Tab", background=_PANEL, foreground=_FG, padding=(12, 5))
+    style.map(
+        "TNotebook.Tab",
+        background=[("selected", "#3a3a3a")],
+        foreground=[("selected", "#ffffff")],
+    )
+    style.map("TButton", background=[("disabled", "#262626"), ("active", "#3a3a3a")])
+    style.map("TCheckbutton", background=[("disabled", _BG), ("active", _BG)])
+    style.map("TRadiobutton", background=[("disabled", _BG), ("active", _BG)])
+    style.configure(
+        "Treeview",
+        background="#252525",
+        foreground=_FG,
+        fieldbackground="#252525",
+        borderwidth=0,
+    )
+    style.configure("Treeview.Heading", background=_PANEL, foreground=_FG)
+    style.map("Treeview", background=[("selected", "#3a3a3a")], foreground=[("selected", "#ffffff")])
+    style.configure("TCombobox", fieldbackground=_PANEL, background=_PANEL, foreground=_FG)
+    style.map("TCombobox", fieldbackground=[("readonly", _PANEL)], foreground=[("readonly", _FG)])
+    root.configure(bg=_BG)
 
 
 def ask_cr3_path(parent: tk.Misc | None = None) -> str | None:
@@ -62,27 +127,38 @@ def show_images(
     pick_path=None,
     on_loaded=None,
 ) -> None:
-    """Open the viewer. ``pick_path`` replaces the file dialog when tests supply one."""
+    """Open the viewer on one file."""
     root = tk.Tk()
     _Viewer(root, Path(path), frame, contents, pick_path, on_loaded)
+    root.mainloop()
+
+
+def show_browser(on_loaded=None) -> None:
+    """Open the viewer with the file list and no picture yet."""
+    root = tk.Tk()
+    _Viewer(root, None, None, (), None, on_loaded)
     root.mainloop()
 
 
 class _Viewer:
     def __init__(self, root, path, frame, contents, pick_path, on_loaded):
         self.root = root
-        self.path = Path(path)
+        self.path = Path(path) if path is not None else None
         self.frame = frame
         self.contents = contents
         self.pick_path = pick_path
         self.on_loaded = on_loaded
+        self.folder = self.path.parent if self.path is not None else Path.cwd()
         self.views = image_views(contents)
         self.index = 0
         self.display = np.zeros((1, 1, 3), dtype=np.uint8)
         self.sensor = None
         self.camera_linear = None
         self.cam_to_xyz = None
+        self._demo_cache: dict[str, np.ndarray] = {}
         self._jpegs: dict[int, np.ndarray] = {}
+        self._file_entries: list[Path] = []
+        self._filling = False
         self.scale = 1.0
         self.offset = (0.0, 0.0)
         self.fitted = True
@@ -90,71 +166,113 @@ class _Viewer:
         self._region_text = None
         self._drag = None
         self._shift_down = False
+        self.turns = 0
+        self._building_tabs = False
         self.photo = None
         self.histogram_window = None
-        self.info_window = None
-        self.root.title(self.path.name)
+        self.root.title(self.path.name if self.path is not None else "CR3")
         self._build()
         self._show_current()
 
     def _build(self) -> None:
-        top = tk.Frame(self.root)
-        top.pack(side=tk.TOP, fill=tk.X)
-        tk.Button(top, text="Åbn", command=self._open).pack(side=tk.LEFT, padx=4, pady=4)
-        self.view_bar = tk.Frame(top)
-        self.view_bar.pack(side=tk.LEFT, fill=tk.X)
-        self.view_buttons: list[tk.Button] = []
+        _apply_dark(self.root)
+        side = ttk.Frame(self.root)
+        side.pack(side=tk.LEFT, fill=tk.Y)
+        self.file_list = tk.Listbox(
+            side,
+            bg="#252525",
+            fg=_FG,
+            selectbackground="#3a3a3a",
+            selectforeground="#ffffff",
+            highlightthickness=0,
+            borderwidth=0,
+            activestyle="none",
+        )
+        self.file_list.pack(fill=tk.BOTH, expand=True, padx=6, pady=(6, 0))
+        self.file_list.bind("<<ListboxSelect>>", self._choose_entry)
+        zoom_row = ttk.Frame(side)
+        zoom_row.pack(fill=tk.X, padx=6, pady=6)
+        ttk.Label(zoom_row, text="Zoom").pack(side=tk.LEFT)
+        self.zoom_var = tk.StringVar(value="Fit")
+        self.zoom_combo = ttk.Combobox(
+            zoom_row,
+            textvariable=self.zoom_var,
+            values=_ZOOM_CHOICES,
+            state="readonly",
+            width=8,
+        )
+        self.zoom_combo.pack(side=tk.LEFT, padx=(8, 0))
+        self.zoom_combo.bind("<<ComboboxSelected>>", self._choose_zoom)
+        hist = ttk.Frame(side)
+        hist.pack(fill=tk.X, padx=6, pady=(0, 6))
+        self.mini = tk.Canvas(hist, width=238, height=90, bg=_BG, highlightthickness=0)
+        self.mini.pack(fill=tk.X)
+        self.expand_hist = ttk.Button(hist, text="⤢", width=3, command=self._open_histogram)
+        self.expand_hist.place(relx=1.0, x=-6, y=4, anchor="ne")
+        self._fill_files(self.folder)
 
-        tools = tk.Frame(self.root)
-        tools.pack(side=tk.TOP, fill=tk.X)
+        self.notebook = ttk.Notebook(self.root)
+        self.notebook.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=6, pady=6)
+        self.picture = ttk.Frame(self.root)
+        self.tool_row = ttk.Frame(self.picture)
+        self.tool_row.pack(fill=tk.X, padx=4, pady=4)
         self.gamma_var = tk.BooleanVar(value=False)
-        self.gamma_button = tk.Checkbutton(
-            tools, text="Gamma 2,2", variable=self.gamma_var, command=self._toggle_gamma
+        self.gamma_button = ttk.Checkbutton(
+            self.tool_row, text="Gamma 2,2", variable=self.gamma_var, command=self._toggle_gamma
         )
-        self.gamma_button.pack(side=tk.LEFT, padx=4)
         self.space_var = tk.StringVar(value=SPACES[0])
-        self.space_buttons = []
-        for space in SPACES:
-            button = tk.Radiobutton(
-                tools,
-                text=space,
-                variable=self.space_var,
-                value=space,
-                command=self._change_color,
-            )
-            button.pack(side=tk.LEFT, padx=2)
-            self.space_buttons.append(button)
-        self.clip_var = tk.BooleanVar(value=False)
-        self.clip_button = tk.Checkbutton(
-            tools, text="Vis klip", variable=self.clip_var, command=self._change_color
+        self.space_combo = ttk.Combobox(
+            self.tool_row, textvariable=self.space_var, values=SPACES, state="readonly", width=14
         )
-        self.clip_button.pack(side=tk.LEFT, padx=4)
-        self.histogram_button = tk.Button(tools, text="Histogram", command=self._open_histogram)
-        self.histogram_button.pack(side=tk.LEFT, padx=4)
-        tk.Button(tools, text="Information", command=self._open_info).pack(side=tk.LEFT, padx=4)
-        tk.Button(tools, text="1:1", command=self._one_to_one).pack(side=tk.LEFT, padx=2)
-        tk.Button(tools, text="Tilpas", command=self._fit).pack(side=tk.LEFT, padx=2)
-
+        self.space_combo.bind("<<ComboboxSelected>>", lambda _event: self._change_color())
+        self.demo_var = tk.StringVar(value=DEMOSAIC[0])
+        self.demo_combo = ttk.Combobox(
+            self.tool_row, textvariable=self.demo_var, values=DEMOSAIC, state="readonly", width=16
+        )
+        self.demo_combo.bind("<<ComboboxSelected>>", lambda _event: self._change_demo())
+        self.clip_var = tk.BooleanVar(value=False)
+        self.clip_button = ttk.Checkbutton(
+            self.tool_row, text="Vis klip", variable=self.clip_var, command=self._change_color
+        )
+        self.rotate_button = ttk.Button(self.tool_row, text="Drej", command=self._rotate)
         self.canvas = tk.Canvas(
-            self.root,
+            self.picture,
             width=_CANVAS[0],
             height=_CANVAS[1],
-            bg="#202020",
+            bg=_BG,
             highlightthickness=0,
         )
         self.canvas.pack(fill=tk.BOTH, expand=True)
-        self.resolution = tk.Label(self.root, anchor="w")
+        self.resolution = ttk.Label(self.picture, anchor="w")
         self.resolution.pack(fill=tk.X, padx=8)
-        status = tk.Frame(self.root)
+        status = ttk.Frame(self.picture)
         status.pack(fill=tk.X, padx=8, pady=(0, 6))
         status.columnconfigure(0, weight=1, uniform="status")
         status.columnconfigure(1, weight=1, uniform="status")
         status.columnconfigure(2, weight=1, uniform="status")
-        self.place_label = tk.Label(status, anchor="w")
+        self.place_label = ttk.Label(status, anchor="w")
         self.place_label.grid(row=0, column=0, sticky="ew")
-        self.color_label = tk.Label(status, anchor="center")
+        self.color_label = ttk.Label(status, anchor="center")
         self.color_label.grid(row=0, column=1, sticky="ew")
-        tk.Label(status).grid(row=0, column=2, sticky="ew")
+        ttk.Label(status).grid(row=0, column=2, sticky="ew")
+
+        self.file_text = _scroll_text(self.notebook)
+        self.raw_text = _scroll_text(self.notebook)
+        self.meta_frame = ttk.Frame(self.notebook)
+        columns = ("identifier", "description", "value")
+        self.meta_table = ttk.Treeview(self.meta_frame, columns=columns, show="headings")
+        self.meta_table.heading("identifier", text="Identifikator")
+        self.meta_table.heading("description", text="Beskrivelse")
+        self.meta_table.heading("value", text="Værdi")
+        self.meta_table.column("identifier", width=160, stretch=False)
+        self.meta_table.column("description", width=240, stretch=False)
+        self.meta_table.column("value", width=360, stretch=True)
+        meta_scroll = ttk.Scrollbar(self.meta_frame, orient=tk.VERTICAL, command=self.meta_table.yview)
+        self.meta_table.configure(yscrollcommand=meta_scroll.set)
+        self.meta_table.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        meta_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self._image_frames: list[ttk.Frame] = []
+        self._rebuild_tabs()
 
         self.canvas.bind("<MouseWheel>", self._wheel)
         self.canvas.bind("<Button-4>", lambda event: self._wheel_step(event, _WHEEL))
@@ -169,23 +287,134 @@ class _Viewer:
         self.root.bind("<KeyPress-Shift_R>", lambda _event: self._set_shift(True))
         self.root.bind("<KeyRelease-Shift_L>", lambda _event: self._set_shift(False))
         self.root.bind("<KeyRelease-Shift_R>", lambda _event: self._set_shift(False))
-        self._rebuild_view_buttons()
+        self.notebook.bind("<<NotebookTabChanged>>", self._tab_changed)
 
     def _show_current(self) -> None:
+        if self.frame is None:
+            self._update_tools()
+            self._draw_mini()
+            return
         self._refresh_display()
-        self._fit()
-        self._update_buttons()
+        if self.fitted or self.zoom_var.get() == "Fit":
+            self._fit()
+        else:
+            self._render()
+        self._update_tools()
+        self._draw_mini()
 
-    def _rebuild_view_buttons(self) -> None:
-        for child in self.view_bar.winfo_children():
-            child.destroy()
-        self.view_buttons = []
-        for index, view in enumerate(self.views):
-            button = tk.Button(
-                self.view_bar, text=view.label, command=lambda i=index: self._select(i)
-            )
-            button.pack(side=tk.LEFT, padx=2, pady=4)
-            self.view_buttons.append(button)
+    def _rebuild_tabs(self, keep: str | None = None) -> None:
+        self._building_tabs = True
+        self.notebook.unbind("<<NotebookTabChanged>>")
+        current = keep
+        if current is None and self.notebook.select():
+            current = self.notebook.tab(self.notebook.select(), "text")
+        for tab in self.notebook.tabs():
+            self.notebook.forget(tab)
+        self._image_frames = []
+        for view in self.views:
+            frame = ttk.Frame(self.notebook)
+            self.notebook.add(frame, text=view.label)
+            self._image_frames.append(frame)
+        self.notebook.add(self.file_text.master, text="Filindhold")
+        self.notebook.add(self.raw_text.master, text="Råbillede")
+        self.notebook.add(self.meta_frame, text="Metadata")
+        names = [view.label for view in self.views] + list(_INFO_TABS)
+        chosen = names.index(current) if current in names else self.index
+        self.notebook.select(chosen)
+        self._building_tabs = False
+        self.notebook.bind("<<NotebookTabChanged>>", self._tab_changed)
+        self._show_selected_page()
+        self._refresh_info()
+
+    def _tab_changed(self, _event=None) -> None:
+        if self._building_tabs or not self.notebook.select():
+            return
+        selected = self.notebook.index(self.notebook.select())
+        if selected >= len(self.views):
+            self.picture.pack_forget()
+            self._update_tools()
+            self._draw_mini()
+            return
+        self._show_selected_page()
+        if selected != self.index:
+            self._select(selected)
+        else:
+            self._update_tools()
+            self._draw_mini()
+
+    def _show_selected_page(self) -> None:
+        if not self.notebook.select():
+            return
+        selected = self.notebook.index(self.notebook.select())
+        if selected < len(self._image_frames):
+            self.picture.pack(in_=self._image_frames[selected], fill=tk.BOTH, expand=True)
+
+    def _viewing_image(self) -> bool:
+        if self.frame is None or not self.views or not self.notebook.select():
+            return False
+        return self.notebook.index(self.notebook.select()) < len(self.views)
+
+    def _fill_files(self, folder: Path) -> None:
+        self.folder = folder
+        self._filling = True
+        self.file_list.delete(0, tk.END)
+        self._file_entries = []
+        parent = folder.parent
+        if parent != folder:
+            self.file_list.insert(tk.END, "..")
+            self._file_entries.append(parent)
+        try:
+            children = list(folder.iterdir())
+        except OSError as exc:
+            messagebox.showerror("CR3", str(exc), parent=self.root)
+            children = []
+        folders = sorted((item for item in children if item.is_dir()), key=lambda item: item.name.lower())
+        pictures = sorted(
+            (item for item in children if item.is_file() and item.suffix.lower() == ".cr3"),
+            key=lambda item: item.name.lower(),
+        )
+        for item in folders:
+            self.file_list.insert(tk.END, item.name)
+            self._file_entries.append(item)
+        for item in pictures:
+            self.file_list.insert(tk.END, item.name)
+            self._file_entries.append(item)
+        self._mark_current()
+        self._filling = False
+
+    def _mark_current(self) -> None:
+        if self.path is None:
+            return
+        for index, entry in enumerate(self._file_entries):
+            if entry.is_file() and entry.resolve() == self.path.resolve():
+                self.file_list.selection_clear(0, tk.END)
+                self.file_list.selection_set(index)
+                self.file_list.see(index)
+                return
+
+    def _choose_entry(self, _event=None) -> None:
+        if self._filling:
+            return
+        chosen = self.file_list.curselection()
+        if not chosen:
+            return
+        entry = self._file_entries[chosen[0]]
+        if entry.is_dir():
+            self._fill_files(entry)
+            return
+        if self.path is not None and entry.resolve() == self.path.resolve():
+            return
+        self._load_path(entry)
+
+    def _choose_zoom(self, _event=None) -> None:
+        if not self._viewing_image():
+            return
+        choice = self.zoom_var.get()
+        if choice == "Fit":
+            self.fitted = True
+            self._fit()
+            return
+        self._zoom_to(_ZOOM_SCALE[choice])
 
     def _select(self, index: int) -> None:
         self.index = index
@@ -196,15 +425,6 @@ class _Viewer:
         self._refresh_histogram()
         self._set_readout("", "")
 
-    def _open(self) -> None:
-        if self.pick_path is not None:
-            chosen = self.pick_path()
-        else:
-            chosen = ask_cr3_path(self.root)
-        if not chosen:
-            return
-        self._load_path(chosen)
-
     def _load_path(self, path) -> None:
         try:
             frame = load_cr3(path)
@@ -212,19 +432,26 @@ class _Viewer:
         except Exception as exc:
             messagebox.showerror("CR3", str(exc), parent=self.root)
             return
-        previous = self.views[self.index]
+        previous = self.views[self.index] if self.views else None
         self.path = Path(path)
         self.frame = frame
         self.contents = contents
         self.views = image_views(contents)
         self.camera_linear = None
         self.cam_to_xyz = None
+        self._demo_cache = {}
         self._jpegs = {}
         self.selection = None
         self._region_text = None
-        self.index = _matching_index(self.views, previous, self.index)
+        self.turns = 0
+        self.index = _matching_index(self.views, previous, self.index) if previous is not None else 0
         self.root.title(self.path.name)
-        self._rebuild_view_buttons()
+        if self.path.parent != self.folder:
+            self._fill_files(self.path.parent)
+        else:
+            self._mark_current()
+        kept = self.notebook.tab(self.notebook.select(), "text") if self.notebook.select() else None
+        self._rebuild_tabs(kept)
         self.fitted = True
         self._show_current()
         self._refresh_histogram()
@@ -235,21 +462,61 @@ class _Viewer:
 
     def _refresh_display(self) -> None:
         view = self.views[self.index]
+        sensor = None
         if view.key == "raw":
-            self.display, self.sensor = raw_collage(self.frame, self.gamma_var.get())
-            return
-        self.sensor = None
-        if view.key == "camera":
+            image, sensor = raw_collage(self.frame, self.gamma_var.get())
+        elif view.key == "camera":
+            linear_camera = self._linear()
+            if self.cam_to_xyz is None:
+                self.cam_to_xyz = camera_to_xyz_matrix(self.frame.rgb_xyz_matrix)
+            linear = linear_colorspace(linear_camera, self.cam_to_xyz, self.space_var.get())
+            image = encode_display(linear, self.space_var.get())
+            if self.clip_var.get():
+                image = paint_clip(image, clip_mask(linear))
+            image = np.ascontiguousarray(image)
+        else:
+            image = self._jpeg_array(view)
+        self._base_display = image
+        self._base_sensor = sensor
+        self._apply_turn()
+
+    def _apply_turn(self) -> None:
+        turn = rotate_tiles if self.views and self.views[self.index].key == "raw" else clockwise
+        self.display = turn(self._base_display, self.turns)
+        self.sensor = turn(self._base_sensor, self.turns)
+
+    def _linear(self):
+        method = self.demo_var.get()
+        if method == "2×2":
             if self.camera_linear is None:
                 self.camera_linear = camera_linear(self.frame)
-                self.cam_to_xyz = camera_to_xyz_matrix(self.frame.rgb_xyz_matrix)
-            linear = linear_colorspace(self.camera_linear, self.cam_to_xyz, self.space_var.get())
-            display = encode_display(linear, self.space_var.get())
-            if self.clip_var.get():
-                display = paint_clip(display, clip_mask(linear))
-            self.display = np.ascontiguousarray(display)
+            return self.camera_linear
+        cached = self._demo_cache.get(method)
+        if cached is None:
+            if method == "Nærmeste nabo":
+                cached = nearest_linear(self.frame)
+            else:
+                cached = demosaic_linear(self.path, method)
+            self._demo_cache[method] = cached
+        return cached
+
+    def _shown_linear(self):
+        if self.frame is None:
+            return None
+        return clockwise(self._linear(), self.turns)
+
+    def _rotate(self) -> None:
+        if not self._viewing_image():
             return
-        self.display = self._jpeg_array(view)
+        self.turns = (self.turns + 1) % 4
+        self.selection = None
+        self._region_text = None
+        self._apply_turn()
+        self.fitted = True
+        self._fit()
+        self._update_tools()
+        self._set_readout("", "")
+        self._refresh_histogram()
 
     def _jpeg_array(self, view: ImageView) -> np.ndarray:
         key = id(view.jpeg)
@@ -269,7 +536,7 @@ class _Viewer:
         self._show_readout()
 
     def _change_color(self) -> None:
-        if self.views[self.index].key != "camera":
+        if not self.views or self.views[self.index].key != "camera":
             return
         self._region_text = None
         self._refresh_display()
@@ -277,20 +544,42 @@ class _Viewer:
         self._show_readout()
         self._refresh_histogram()
 
-    def _update_buttons(self) -> None:
-        key = self.views[self.index].key
-        self.gamma_button.config(state=tk.NORMAL if key == "raw" else tk.DISABLED)
-        color_state = tk.NORMAL if key == "camera" else tk.DISABLED
-        for button in self.space_buttons:
-            button.config(state=color_state)
-        self.clip_button.config(state=color_state)
-        self.histogram_button.config(state=tk.NORMAL if key == "camera" else tk.DISABLED)
-        for index, button in enumerate(self.view_buttons):
-            button.config(relief=tk.SUNKEN if index == self.index else tk.RAISED)
-        view = self.views[self.index]
-        if view.key == "jpeg" and view.width is not None:
-            self.resolution.config(text=f"{view.width} x {view.height}")
-        else:
+    def _change_demo(self) -> None:
+        if not self.views or self.views[self.index].key != "camera":
+            return
+        self.selection = None
+        self._region_text = None
+        self._refresh_display()
+        self.fitted = True
+        self.zoom_var.set("Fit")
+        self._fit()
+        self._update_tools()
+        self._set_readout("", "")
+        self._refresh_histogram()
+
+    def _update_tools(self) -> None:
+        viewing = self._viewing_image()
+        key = self.views[self.index].key if viewing else ""
+        for widget in (
+            self.gamma_button,
+            self.space_combo,
+            self.demo_combo,
+            self.clip_button,
+            self.rotate_button,
+        ):
+            widget.pack_forget()
+        if key == "raw":
+            self.gamma_button.pack(side=tk.LEFT, padx=2)
+            self.rotate_button.pack(side=tk.LEFT, padx=2)
+        elif key == "camera":
+            self.space_combo.pack(side=tk.LEFT, padx=2)
+            self.demo_combo.pack(side=tk.LEFT, padx=2)
+            self.clip_button.pack(side=tk.LEFT, padx=2)
+            self.rotate_button.pack(side=tk.LEFT, padx=2)
+        elif key == "jpeg":
+            self.rotate_button.pack(side=tk.LEFT, padx=2)
+        self.zoom_combo.configure(state="readonly" if viewing else "disabled")
+        if self.frame is not None:
             height, width = self.display.shape[:2]
             self.resolution.config(text=f"{width} x {height}")
 
@@ -317,9 +606,6 @@ class _Viewer:
         )
         self.fitted = True
         self._render()
-
-    def _one_to_one(self) -> None:
-        self._zoom_to(1.0)
 
     def _zoom_to(self, scale: float) -> None:
         width, height = self._canvas_size()
@@ -429,8 +715,9 @@ class _Viewer:
             return "", ""
         kind = self.views[self.index].key
         if kind == "camera":
+            shown = self._shown_linear()
             rgb = linear_colorspace(
-                self.camera_linear[iy, ix].astype(np.float64),
+                shown[iy, ix].astype(np.float64),
                 self.cam_to_xyz,
                 self.space_var.get(),
             )
@@ -447,8 +734,9 @@ class _Viewer:
         x0, y0, x1, y1 = bounds
         kind = self.views[self.index].key
         if kind == "camera":
+            shown = self._shown_linear()
             linear = linear_colorspace(
-                self.camera_linear[y0:y1, x0:x1],
+                shown[y0:y1, x0:x1],
                 self.cam_to_xyz,
                 self.space_var.get(),
             )
@@ -501,9 +789,11 @@ class _Viewer:
         return canvas
 
     def current_histograms(self):
-        if self.views[self.index].key != "camera" or self.camera_linear is None:
+        if self.frame is None or not self.views or self.views[self.index].key != "camera":
             return ()
-        image = self.camera_linear
+        image = self._shown_linear()
+        if image is None:
+            return ()
         if self.selection is not None:
             bounds = pixel_bounds(self.selection, image.shape[0], image.shape[1])
             if bounds is None:
@@ -525,8 +815,6 @@ class _Viewer:
         return format_position(bounds)
 
     def _open_histogram(self) -> None:
-        if self.views[self.index].key != "camera":
-            return
         if self.histogram_window is not None:
             self.histogram_window.top.lift()
             self.histogram_window.refresh()
@@ -534,19 +822,34 @@ class _Viewer:
         self.histogram_window = _HistogramWindow(self)
 
     def _refresh_histogram(self) -> None:
+        self._draw_mini()
         if self.histogram_window is not None:
             self.histogram_window.refresh()
 
-    def _open_info(self) -> None:
-        if self.info_window is not None:
-            self.info_window.top.lift()
-            self.info_window.refresh()
+    def _draw_mini(self) -> None:
+        self.mini.delete("all")
+        if not self._viewing_image() or self.views[self.index].key != "camera":
             return
-        self.info_window = _InfoWindow(self)
+        charts = self.current_histograms()
+        if charts:
+            _draw_bars(self.mini, charts[0][1], _bar_color(charts[0][0]))
 
     def _refresh_info(self) -> None:
-        if self.info_window is not None:
-            self.info_window.refresh()
+        if self.frame is None or self.path is None:
+            _set_text(self.file_text, "")
+            _set_text(self.raw_text, "")
+            self.meta_table.delete(*self.meta_table.get_children())
+            return
+        _set_text(self.file_text, format_contents(self.contents))
+        _set_text(self.raw_text, format_frame(self.frame))
+        self.meta_table.delete(*self.meta_table.get_children())
+        for index, row in enumerate(read_metadata(self.path)):
+            self.meta_table.insert(
+                "",
+                tk.END,
+                iid=str(index),
+                values=(row.identifier, row.description, row.value),
+            )
 
 
 class _HistogramWindow:
@@ -554,15 +857,16 @@ class _HistogramWindow:
         self.viewer = viewer
         self.top = tk.Toplevel(viewer.root)
         self.top.title("Histogram")
+        self.top.configure(bg=_BG)
         self.top.protocol("WM_DELETE_WINDOW", self.close)
-        bar = tk.Frame(self.top)
+        bar = ttk.Frame(self.top)
         bar.pack(fill=tk.X)
-        tk.Button(bar, text="Hele billedet", command=viewer._clear_selection).pack(
+        ttk.Button(bar, text="Hele billedet", command=viewer._clear_selection).pack(
             side=tk.LEFT, padx=4, pady=4
         )
-        self.status = tk.Label(bar, anchor="w")
+        self.status = ttk.Label(bar, anchor="w")
         self.status.pack(side=tk.LEFT, padx=8)
-        self.body = tk.Frame(self.top)
+        self.body = ttk.Frame(self.top)
         self.body.pack(fill=tk.BOTH, expand=True)
         self.refresh()
 
@@ -572,11 +876,11 @@ class _HistogramWindow:
         charts = self.viewer.current_histograms()
         self.status.config(text=self.viewer.selection_label())
         if not charts:
-            tk.Label(self.body, text="Histogram findes kun for billedet fra råfilen.").pack(padx=8, pady=8)
+            ttk.Label(self.body, text="Histogram findes kun for RAW.").pack(padx=8, pady=8)
             return
         for title, counts in charts:
-            tk.Label(self.body, text=title, anchor="w").pack(fill=tk.X, padx=8)
-            canvas = tk.Canvas(self.body, width=520, height=110, bg="white", highlightthickness=0)
+            ttk.Label(self.body, text=title, anchor="w").pack(fill=tk.X, padx=8)
+            canvas = tk.Canvas(self.body, width=520, height=110, bg=_BG, highlightthickness=0)
             canvas.pack(padx=8, pady=(0, 8))
             _draw_bars(canvas, counts, _bar_color(title))
 
@@ -585,55 +889,18 @@ class _HistogramWindow:
         self.viewer.histogram_window = None
 
 
-class _InfoWindow:
-    def __init__(self, viewer: _Viewer) -> None:
-        self.viewer = viewer
-        self.top = tk.Toplevel(viewer.root)
-        self.top.protocol("WM_DELETE_WINDOW", self.close)
-        notebook = ttk.Notebook(self.top)
-        notebook.pack(fill=tk.BOTH, expand=True)
-        self.file_text = _scroll_text(notebook)
-        self.raw_text = _scroll_text(notebook)
-        notebook.add(self.file_text.master, text="Filindhold")
-        notebook.add(self.raw_text.master, text="Råbillede")
-        meta = tk.Frame(notebook)
-        columns = ("identifier", "description", "value")
-        self.table = ttk.Treeview(meta, columns=columns, show="headings")
-        self.table.heading("identifier", text="Identifikator")
-        self.table.heading("description", text="Beskrivelse")
-        self.table.heading("value", text="Værdi")
-        self.table.column("identifier", width=160, stretch=False)
-        self.table.column("description", width=220, stretch=False)
-        self.table.column("value", width=360, stretch=True)
-        scroll = ttk.Scrollbar(meta, orient=tk.VERTICAL, command=self.table.yview)
-        self.table.configure(yscrollcommand=scroll.set)
-        self.table.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        scroll.pack(side=tk.RIGHT, fill=tk.Y)
-        notebook.add(meta, text="Metadata")
-        self.top.geometry("780x480")
-        self.refresh()
-
-    def refresh(self) -> None:
-        self.top.title(self.viewer.path.name)
-        _set_text(self.file_text, format_contents(self.viewer.contents))
-        _set_text(self.raw_text, format_frame(self.viewer.frame))
-        self.table.delete(*self.table.get_children())
-        for index, row in enumerate(read_metadata(self.viewer.path)):
-            self.table.insert(
-                "",
-                tk.END,
-                iid=str(index),
-                values=(row.identifier, row.description, row.value),
-            )
-
-    def close(self) -> None:
-        self.top.destroy()
-        self.viewer.info_window = None
-
-
-def _scroll_text(notebook: ttk.Notebook) -> tk.Text:
-    frame = tk.Frame(notebook)
-    text = tk.Text(frame, wrap=tk.NONE, font="TkFixedFont")
+def _scroll_text(parent: tk.Misc) -> tk.Text:
+    frame = ttk.Frame(parent)
+    text = tk.Text(
+        frame,
+        wrap=tk.NONE,
+        font="TkFixedFont",
+        bg="#252525",
+        fg=_FG,
+        insertbackground=_FG,
+        highlightthickness=0,
+        borderwidth=0,
+    )
     scroll = ttk.Scrollbar(frame, orient=tk.VERTICAL, command=text.yview)
     text.configure(yscrollcommand=scroll.set)
     text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
@@ -669,14 +936,18 @@ def _bar_color(title: str) -> str:
     if title.startswith("Blå"):
         return "#4060c0"
     if title == "Alle":
-        return "#444444"
+        return "#b0b0b0"
     return "#2e8b57"
 
 
 def _draw_bars(canvas: tk.Canvas, counts: np.ndarray, color: str) -> None:
+    width = max(int(canvas.cget("width")), 1)
+    height = max(int(canvas.cget("height")), 1)
     peak = int(counts.max()) if counts.size else 1
     peak = max(peak, 1)
+    count_n = max(int(counts.size), 1)
     for index, count in enumerate(counts):
-        bar_height = int(float(count) / peak * 100)
-        x = 4 + index * 2
-        canvas.create_rectangle(x, 104 - bar_height, x + 2, 104, fill=color, width=0)
+        bar_height = int(float(count) / peak * (height - 8))
+        x0 = index * width // count_n
+        x1 = (index + 1) * width // count_n + 1
+        canvas.create_rectangle(x0, height - bar_height, x1, height, fill=color, width=0)

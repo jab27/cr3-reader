@@ -10,7 +10,7 @@ import numpy as np
 from cr3read.container import read_contents
 from cr3read.info import console_report
 from cr3read.load import load_cr3
-from cr3read.show import ask_cr3_path, show_images
+from cr3read.show import show_browser, show_images
 
 
 def main(argv: list[str] | None = None, pick_path=None) -> None:
@@ -21,7 +21,7 @@ def main(argv: list[str] | None = None, pick_path=None) -> None:
         "path",
         nargs="?",
         type=Path,
-        help="Sti til en .CR3-fil. Udelades den, åbnes en filvælger.",
+        help="Sti til en .CR3-fil. Udelades den, åbnes visningen med filnavigation.",
     )
     parser.add_argument("--npy", type=Path, help="Gem Bayer-arrayet som .npy")
     parser.add_argument(
@@ -36,7 +36,10 @@ def main(argv: list[str] | None = None, pick_path=None) -> None:
     path = args.path
     show = args.show
     if path is None:
-        chosen = (pick_path or ask_cr3_path)()
+        if pick_path is None:
+            show_browser()
+            return
+        chosen = pick_path()
         if not chosen:
             return
         path = Path(chosen)

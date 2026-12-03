@@ -22,22 +22,21 @@ class ImageView:
     height: int | None = None
 
 
+_JPEG_LABEL = {
+    "THMB": "JPEG Mini",
+    "mdat": "JPEG Fuld",
+}
+
+
 def image_views(contents: tuple[ContentItem, ...]) -> tuple[ImageView, ...]:
-    """Raw sensor, the color image built from it, then each embedded JPEG."""
+    """Bayer data, the color image built from it, then each embedded JPEG."""
     views = [
-        ImageView("raw", "Rå sensor"),
-        ImageView("camera", "Fra råfilen"),
+        ImageView("raw", "Bayer-Data"),
+        ImageView("camera", "RAW"),
     ]
     for item in contents:
         if item.image is None:
             continue
-        views.append(
-            ImageView(
-                "jpeg",
-                item.summary.removesuffix("."),
-                item.image,
-                item.width,
-                item.height,
-            )
-        )
+        label = _JPEG_LABEL.get(item.name, "JPEG Mellem")
+        views.append(ImageView("jpeg", label, item.image, item.width, item.height))
     return tuple(views)

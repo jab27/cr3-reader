@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 
 from cr3read.load import RawFrame, color_planes
@@ -80,6 +82,78 @@ def camera_to_xyz_matrix(rgb_xyz_matrix: np.ndarray) -> np.ndarray:
     totals[totals == 0] = 1
     camera_to_equal = np.linalg.inv(stored / totals)
     return _D65_FROM_EQUAL @ camera_to_equal
+
+
+DEMOSAIC = (
+    "2×2",
+    "Nærmeste nabo",
+    "LINEAR",
+    "AHD",
+    "AMAZE",
+    "DCB",
+    "PPG",
+    "VNG",
+    "DHT",
+    "AAHD",
+)
+
+
+def nearest_linear(frame: RawFrame) -> np.ndarray:
+    """Full-size camera RGB. Missing colors are copied from the nearest sample.
+
+    Black level, white level, and white balance match ``camera_linear``.
+    """
+    height, width = frame.bayer.shape
+    channels = [np.full((height, width), np.nan, dtype=np.float32) for _ in range(3)]
+    used: set[int] = set()
+    green_index = frame.channel_order.index("G")
+    green_wb = frame.white_balance[green_index] or 1.0
+    for row, col, letter in zip((0, 0, 1, 1), (0, 1, 0, 1), frame.pattern, strict=True):
+        black, balance = _plane_levels(frame, letter, used)
+        span = max(frame.white_level - black, 1)
+        sample = frame.bayer[row::2, col::2].astype(np.float32)
+        channels[_TINT[letter]][row::2, col::2] = (sample - black) / span * (balance / green_wb)
+    rgb = np.zeros((height, width, 3), dtype=np.float32)
+    for index, plane in enumerate(channels):
+        rgb[..., index] = _nearest_fill(plane)
+    return rgb
+
+
+def demosaic_linear(path: Path, method: str) -> np.ndarray:
+    """Full-size camera RGB from rawpy, linear and still in camera color."""
+    import rawpy
+
+    algorithm = getattr(rawpy.DemosaicAlgorithm, method)
+    with rawpy.imread(str(path)) as raw:
+        rgb = raw.postprocess(
+            demosaic_algorithm=algorithm,
+            gamma=(1, 1),
+            no_auto_bright=True,
+            output_bps=16,
+            output_color=rawpy.ColorSpace.raw,
+            use_camera_wb=True,
+            user_flip=0,
+        )
+    return np.asarray(rgb, dtype=np.float32) / np.float32(65535)
+
+
+def _nearest_fill(plane: np.ndarray) -> np.ndarray:
+    """Copy each known sample to the closest empty pixels."""
+    out = plane.copy()
+    shifts = ((0, 1), (0, -1), (1, 0), (-1, 0), (1, 1), (1, -1), (-1, 1), (-1, -1))
+    for dy, dx in shifts:
+        shifted = np.roll(np.roll(out, dy, axis=0), dx, axis=1)
+        if dy > 0:
+            shifted[:dy, :] = np.nan
+        elif dy < 0:
+            shifted[dy:, :] = np.nan
+        if dx > 0:
+            shifted[:, :dx] = np.nan
+        elif dx < 0:
+            shifted[:, dx:] = np.nan
+        missing = np.isnan(out)
+        np.copyto(out, shifted, where=missing & ~np.isnan(shifted))
+    return np.nan_to_num(out, nan=0.0)
 
 
 def camera_linear(frame: RawFrame) -> np.ndarray:
