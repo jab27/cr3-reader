@@ -228,9 +228,32 @@ def display_codes(linear: np.ndarray, space: str) -> np.ndarray:
 
 def paint_clip(display: np.ndarray, mask: np.ndarray) -> np.ndarray:
     """Paint clipped pixels red and leave the rest of the picture as it is."""
-    painted = np.array(display, copy=True)
+    return apply_clip(display, mask)
+
+
+def apply_clip(image: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    """Return a copy with clipped pixels painted red. ``image`` itself is unchanged."""
+    painted = np.array(image, copy=True)
     painted[mask] = (255, 0, 0)
     return painted
+
+
+def sensor_fraction(value: float, black: float, white: float) -> float:
+    """Where ``value`` sits between black and white, clamped to the ends."""
+    span = white - black
+    if span <= 0:
+        return 0.0
+    return float(min(1.0, max(0.0, (value - black) / span)))
+
+
+def plane_black(frame: RawFrame, tile: int) -> int:
+    """Black level of one Bayer quadrant, in collage order."""
+    used: set[int] = set()
+    blacks = []
+    for letter in frame.pattern:
+        black, _balance = _plane_levels(frame, letter, used)
+        blacks.append(black)
+    return blacks[tile]
 
 
 def raw_collage(frame: RawFrame, gamma: bool) -> tuple[np.ndarray, np.ndarray]:
@@ -361,8 +384,6 @@ def format_readout(
         colors = f"R {int(codes[0])}  G {int(codes[1])}  B {int(codes[2])}"
     else:
         colors = _jpeg_text(rgb, averaged)
-        if sensor is not None:
-            colors = f"{colors}   sensor {_sensor_text(sensor, averaged)}"
     return format_position(position), colors
 
 
@@ -370,12 +391,6 @@ def _jpeg_text(rgb: np.ndarray, averaged: bool) -> str:
     if averaged:
         return f"R {rgb[0]:.1f}  G {rgb[1]:.1f}  B {rgb[2]:.1f}"
     return f"R {int(round(float(rgb[0])))}  G {int(round(float(rgb[1])))}  B {int(round(float(rgb[2])))}"
-
-
-def _sensor_text(sensor: float, averaged: bool) -> str:
-    if averaged:
-        return f"{sensor:.1f}"
-    return str(int(round(sensor)))
 
 
 def _plane_levels(frame: RawFrame, letter: str, used: set[int]) -> tuple[int, float]:

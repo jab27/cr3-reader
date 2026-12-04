@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import io
+import queue
+import threading
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox
@@ -25,9 +27,10 @@ from cr3read.color import (
     format_readout,
     linear_colorspace,
     nearest_linear,
-    paint_clip,
+    plane_black,
     pixel_bounds,
     raw_collage,
+    sensor_fraction,
 )
 from cr3read.container import ContentItem, format_contents, read_contents
 from cr3read.info import format_frame, read_metadata
@@ -44,6 +47,13 @@ _PANEL = "#2a2a2a"
 _INFO_TABS = ("Filindhold", "Råbillede", "Metadata")
 _ZOOM_CHOICES = ("10 %", "25 %", "50 %", "100 %", "Fit")
 _ZOOM_SCALE = {"10 %": 0.10, "25 %": 0.25, "50 %": 0.50, "100 %": 1.0}
+
+
+def _quadrant(x: int, y: int, height: int, width: int) -> int:
+    """Bayer collage corner: 0 top-left, then across, then the bottom row."""
+    column = 0 if x < width // 2 else 1
+    row = 0 if y < height // 2 else 1
+    return row * 2 + column
 
 
 def clockwise(image: np.ndarray | None, turns: int):
@@ -75,6 +85,8 @@ def _apply_dark(root: tk.Misc) -> None:
     style.configure(".", background=_BG, foreground=_FG, fieldbackground=_PANEL)
     style.configure("TFrame", background=_BG)
     style.configure("TLabel", background=_BG, foreground=_FG)
+    style.configure("Spinner.TFrame", background=_PANEL)
+    style.configure("Spinner.TLabel", background=_PANEL, foreground=_FG)
     style.configure("TButton", background=_PANEL, foreground=_FG, padding=(8, 3))
     style.configure("TCheckbutton", background=_BG, foreground=_FG)
     style.configure("TRadiobutton", background=_BG, foreground=_FG)
@@ -148,7 +160,7 @@ class _Viewer:
         self.contents = contents
         self.pick_path = pick_path
         self.on_loaded = on_loaded
-        self.folder = self.path.parent if self.path is not None else Path.cwd()
+        self.folder = (self.path.parent if self.path is not None else Path.cwd()).resolve()
         self.views = image_views(contents)
         self.index = 0
         self.display = np.zeros((1, 1, 3), dtype=np.uint8)
@@ -168,6 +180,22 @@ class _Viewer:
         self._shift_down = False
         self.turns = 0
         self._building_tabs = False
+        self._base_mask = None
+        self.clip_mask = None
+        self._charts = ()
+        self._busy = False
+        self._workers = 0
+        self._polling = False
+        self._done_queue = queue.Queue()
+        self._inside_finish = False
+        self._pending = None
+        self._cancel_event = None
+        self._job_serial = 0
+        self._spin_step = 0
+        self._metadata_rows = None
+        self._metadata_error = None
+        self.display = None
+        self.sensor = None
         self.photo = None
         self.histogram_window = None
         self.root.title(self.path.name if self.path is not None else "CR3")
@@ -178,6 +206,8 @@ class _Viewer:
         _apply_dark(self.root)
         side = ttk.Frame(self.root)
         side.pack(side=tk.LEFT, fill=tk.Y)
+        self.path_label = ttk.Label(side, anchor="w")
+        self.path_label.pack(fill=tk.X, padx=6, pady=(6, 0))
         self.file_list = tk.Listbox(
             side,
             bg="#252525",
@@ -203,6 +233,8 @@ class _Viewer:
         )
         self.zoom_combo.pack(side=tk.LEFT, padx=(8, 0))
         self.zoom_combo.bind("<<ComboboxSelected>>", self._choose_zoom)
+        self.rotate_button = ttk.Button(zoom_row, text="Drej", command=self._rotate)
+        self.rotate_button.pack(side=tk.LEFT, padx=(8, 0))
         hist = ttk.Frame(side)
         hist.pack(fill=tk.X, padx=6, pady=(0, 6))
         self.mini = tk.Canvas(hist, width=238, height=90, bg=_BG, highlightthickness=0)
@@ -232,9 +264,8 @@ class _Viewer:
         self.demo_combo.bind("<<ComboboxSelected>>", lambda _event: self._change_demo())
         self.clip_var = tk.BooleanVar(value=False)
         self.clip_button = ttk.Checkbutton(
-            self.tool_row, text="Vis klip", variable=self.clip_var, command=self._change_color
+            self.tool_row, text="Vis klip", variable=self.clip_var, command=self._toggle_clip
         )
-        self.rotate_button = ttk.Button(self.tool_row, text="Drej", command=self._rotate)
         self.canvas = tk.Canvas(
             self.picture,
             width=_CANVAS[0],
@@ -243,8 +274,18 @@ class _Viewer:
             highlightthickness=0,
         )
         self.canvas.pack(fill=tk.BOTH, expand=True)
-        self.resolution = ttk.Label(self.picture, anchor="w")
-        self.resolution.pack(fill=tk.X, padx=8)
+        self._sensor_mark = (None, None)
+        size_row = ttk.Frame(self.picture)
+        size_row.pack(fill=tk.X, padx=8)
+        size_row.columnconfigure(0, weight=1, uniform="size")
+        size_row.columnconfigure(1, weight=1, uniform="size")
+        size_row.columnconfigure(2, weight=1, uniform="size")
+        self.resolution = ttk.Label(size_row, anchor="w")
+        self.resolution.grid(row=0, column=0, sticky="ew")
+        self.sensor_line = tk.Canvas(size_row, height=22, bg=_BG, highlightthickness=0)
+        self.sensor_line.grid(row=0, column=1, sticky="ew")
+        self.sensor_line.bind("<Configure>", self._redraw_sensor)
+        ttk.Label(size_row).grid(row=0, column=2, sticky="ew")
         status = ttk.Frame(self.picture)
         status.pack(fill=tk.X, padx=8, pady=(0, 6))
         status.columnconfigure(0, weight=1, uniform="status")
@@ -272,6 +313,10 @@ class _Viewer:
         self.meta_table.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         meta_scroll.pack(side=tk.RIGHT, fill=tk.Y)
         self._image_frames: list[ttk.Frame] = []
+        self.spinner = ttk.Frame(self.canvas, padding=12, style="Spinner.TFrame")
+        self.spinner_label = ttk.Label(self.spinner, text="·", style="Spinner.TLabel")
+        self.spinner_label.pack(pady=(0, 8))
+        ttk.Button(self.spinner, text="Annuller", command=self._cancel_current).pack()
         self._rebuild_tabs()
 
         self.canvas.bind("<MouseWheel>", self._wheel)
@@ -282,7 +327,7 @@ class _Viewer:
         self.canvas.bind("<ButtonRelease-1>", self._release)
         self.canvas.bind("<Motion>", self._hover)
         self.canvas.bind("<Configure>", self._configure)
-        self.root.bind("<Escape>", self._clear_selection)
+        self.root.bind("<Escape>", self._escape)
         self.root.bind("<KeyPress-Shift_L>", lambda _event: self._set_shift(True))
         self.root.bind("<KeyPress-Shift_R>", lambda _event: self._set_shift(True))
         self.root.bind("<KeyRelease-Shift_L>", lambda _event: self._set_shift(False))
@@ -294,13 +339,134 @@ class _Viewer:
             self._update_tools()
             self._draw_mini()
             return
-        self._refresh_display()
+        view = self.views[self.index]
+        if view.key == "jpeg":
+            self._cancel_current()
+            self._refresh_display()
+            self._present_display()
+            return
+        self._request_picture()
+
+    def _present_display(self) -> None:
         if self.fitted or self.zoom_var.get() == "Fit":
             self._fit()
         else:
             self._render()
         self._update_tools()
-        self._draw_mini()
+        self._request_histogram()
+
+    def _begin_job(self, work, done) -> None:
+        if self._inside_finish:
+            self._pending = (work, done)
+            return
+        if self._busy:
+            if self._cancel_event is not None:
+                self._cancel_event.set()
+            self._pending = (work, done)
+            return
+        self._launch(work, done)
+
+    def _launch(self, work, done) -> None:
+        self._job_serial += 1
+        serial = self._job_serial
+        cancel = threading.Event()
+        self._cancel_event = cancel
+        self._workers += 1
+        self._show_spinner()
+
+        def run() -> None:
+            error = None
+            result = None
+            try:
+                result = work(cancel)
+            except Exception as exc:
+                error = exc
+            self._done_queue.put((serial, cancel, error, result, done))
+
+        threading.Thread(target=run, daemon=True).start()
+        self._schedule_poll()
+
+    def _schedule_poll(self) -> None:
+        if self._polling:
+            return
+        self._polling = True
+        self.root.after(30, self._poll_jobs)
+
+    def _poll_jobs(self) -> None:
+        self._polling = False
+        try:
+            while True:
+                serial, cancel, error, result, done = self._done_queue.get_nowait()
+                self._finish_job(serial, cancel, error, result, done)
+        except queue.Empty:
+            pass
+        finally:
+            if self._workers:
+                self._schedule_poll()
+
+    def _finish_job(self, serial, cancel, error, result, done) -> None:
+        pending = None
+        try:
+            if serial != self._job_serial:
+                return
+            self._inside_finish = True
+            try:
+                if not cancel.is_set() and error is None and result is not None:
+                    done(result)
+                elif error is not None and not cancel.is_set():
+                    self.resolution.config(text=str(error))
+            finally:
+                self._inside_finish = False
+            pending = self._pending
+            self._pending = None
+        finally:
+            self._workers -= 1
+            if serial == self._job_serial:
+                if pending is not None:
+                    self._launch(*pending)
+                else:
+                    self._hide_spinner()
+
+    def _cancel_current(self) -> None:
+        self._pending = None
+        if self._cancel_event is not None:
+            self._cancel_event.set()
+
+    def _escape(self, _event=None) -> None:
+        if self._busy:
+            self._cancel_current()
+            return
+        self._clear_selection()
+
+    def _show_spinner(self) -> None:
+        self._busy = True
+        self.spinner.place(relx=0.5, rely=0.5, anchor="center")
+        self.spinner.lift()
+        self._spin()
+
+    def _hide_spinner(self) -> None:
+        self._busy = False
+        self._cancel_event = None
+        self.spinner.place_forget()
+
+    def _spin(self) -> None:
+        if not self._busy:
+            return
+        self._spin_step = (self._spin_step + 1) % 4
+        self.spinner_label.config(text="·" * (self._spin_step + 1))
+        self.root.after(160, self._spin)
+
+    def wait_idle(self, root: tk.Misc, timeout: float = 60) -> None:
+        """Let worker results land. Tests use this instead of staying in mainloop."""
+        import time
+
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            root.update()
+            if self._workers == 0 and not self._busy and self._pending is None:
+                return
+            time.sleep(0.02)
+        raise TimeoutError("beregningen blev ikke færdig")
 
     def _rebuild_tabs(self, keep: str | None = None) -> None:
         self._building_tabs = True
@@ -355,7 +521,9 @@ class _Viewer:
         return self.notebook.index(self.notebook.select()) < len(self.views)
 
     def _fill_files(self, folder: Path) -> None:
+        folder = folder.resolve()
         self.folder = folder
+        self.path_label.config(text=str(folder))
         self._filling = True
         self.file_list.delete(0, tk.END)
         self._file_entries = []
@@ -422,68 +590,140 @@ class _Viewer:
         self._region_text = None
         self.fitted = True
         self._show_current()
-        self._refresh_histogram()
         self._set_readout("", "")
 
     def _load_path(self, path) -> None:
-        try:
-            frame = load_cr3(path)
-            contents = read_contents(path)
-        except Exception as exc:
-            messagebox.showerror("CR3", str(exc), parent=self.root)
-            return
-        previous = self.views[self.index] if self.views else None
-        self.path = Path(path)
-        self.frame = frame
-        self.contents = contents
-        self.views = image_views(contents)
-        self.camera_linear = None
-        self.cam_to_xyz = None
-        self._demo_cache = {}
-        self._jpegs = {}
-        self.selection = None
-        self._region_text = None
-        self.turns = 0
-        self.index = _matching_index(self.views, previous, self.index) if previous is not None else 0
-        self.root.title(self.path.name)
-        if self.path.parent != self.folder:
-            self._fill_files(self.path.parent)
-        else:
-            self._mark_current()
-        kept = self.notebook.tab(self.notebook.select(), "text") if self.notebook.select() else None
-        self._rebuild_tabs(kept)
-        self.fitted = True
-        self._show_current()
-        self._refresh_histogram()
-        self._refresh_info()
-        self._set_readout("", "")
-        if self.on_loaded is not None:
-            self.on_loaded(self.path, self.frame, self.contents)
+        file_path = Path(path)
+
+        def work(cancel):
+            frame = load_cr3(file_path)
+            if cancel.is_set():
+                return None
+            contents = read_contents(file_path)
+            if cancel.is_set():
+                return None
+            try:
+                rows = read_metadata(file_path)
+                error = None
+            except Exception as exc:
+                rows = ()
+                error = str(exc)
+            if cancel.is_set():
+                return None
+            return frame, contents, rows, error
+
+        def done(result) -> None:
+            frame, contents, rows, error = result
+            previous = self.views[self.index] if self.views else None
+            self.path = file_path
+            self.frame = frame
+            self.contents = contents
+            self.views = image_views(contents)
+            self.camera_linear = None
+            self.cam_to_xyz = None
+            self._demo_cache = {}
+            self._jpegs = {}
+            self._base_mask = None
+            self.clip_mask = None
+            self._charts = ()
+            self._metadata_rows = rows
+            self._metadata_error = error
+            self.selection = None
+            self._region_text = None
+            self.turns = 0
+            self.index = _matching_index(self.views, previous, self.index) if previous is not None else 0
+            self.root.title(self.path.name)
+            if self.path.parent != self.folder:
+                self._fill_files(self.path.parent)
+            else:
+                self._mark_current()
+            kept = self.notebook.tab(self.notebook.select(), "text") if self.notebook.select() else None
+            self._rebuild_tabs(kept)
+            self._refresh_info()
+            self.fitted = True
+            self._show_current()
+            self._set_readout("", "")
+            if self.on_loaded is not None:
+                self.on_loaded(self.path, self.frame, self.contents)
+
+        self._begin_job(work, done)
 
     def _refresh_display(self) -> None:
         view = self.views[self.index]
-        sensor = None
-        if view.key == "raw":
-            image, sensor = raw_collage(self.frame, self.gamma_var.get())
-        elif view.key == "camera":
-            linear_camera = self._linear()
-            if self.cam_to_xyz is None:
-                self.cam_to_xyz = camera_to_xyz_matrix(self.frame.rgb_xyz_matrix)
-            linear = linear_colorspace(linear_camera, self.cam_to_xyz, self.space_var.get())
-            image = encode_display(linear, self.space_var.get())
-            if self.clip_var.get():
-                image = paint_clip(image, clip_mask(linear))
-            image = np.ascontiguousarray(image)
-        else:
-            image = self._jpeg_array(view)
-        self._base_display = image
-        self._base_sensor = sensor
+        self._base_display = self._jpeg_array(view)
+        self._base_sensor = None
+        self._base_mask = None
         self._apply_turn()
+
+    def _request_picture(self) -> None:
+        view = self.views[self.index]
+        frame = self.frame
+        path = self.path
+        gamma = self.gamma_var.get()
+        space = self.space_var.get()
+        method = self.demo_var.get()
+        cached = self.camera_linear if method == "2×2" else self._demo_cache.get(method)
+        need_meta = self._metadata_rows is None and path is not None
+
+        def work(cancel):
+            if view.key == "raw":
+                image, sensor = raw_collage(frame, gamma)
+                if cancel.is_set():
+                    return None
+                built = ("raw", image, sensor, None, None, None)
+            else:
+                linear = cached
+                if linear is None:
+                    if method == "2×2":
+                        linear = camera_linear(frame)
+                    elif method == "Nærmeste nabo":
+                        linear = nearest_linear(frame)
+                    else:
+                        linear = demosaic_linear(path, method)
+                if cancel.is_set() or linear is None:
+                    return None
+                matrix = camera_to_xyz_matrix(frame.rgb_xyz_matrix)
+                colored = linear_colorspace(linear, matrix, space)
+                if cancel.is_set():
+                    return None
+                image = np.ascontiguousarray(encode_display(colored, space))
+                built = ("camera", image, None, linear, matrix, clip_mask(colored))
+            meta = None
+            if need_meta and not cancel.is_set():
+                try:
+                    meta = (read_metadata(path), None)
+                except Exception as exc:
+                    meta = ((), str(exc))
+                if cancel.is_set():
+                    return None
+            return (*built, meta)
+
+        def done(result) -> None:
+            if not self.views or self.views[self.index].key != view.key:
+                return
+            kind, image, sensor, linear, matrix, mask, meta = result
+            if kind == "camera":
+                if method == "2×2":
+                    self.camera_linear = linear
+                else:
+                    self._demo_cache[method] = linear
+                self.cam_to_xyz = matrix
+            self._base_display = image
+            self._base_sensor = sensor
+            self._base_mask = mask
+            if meta is not None:
+                self._metadata_rows, self._metadata_error = meta
+                self._refresh_info()
+            self._apply_turn()
+            self._present_display()
+
+        self._begin_job(work, done)
 
     def _apply_turn(self) -> None:
         turn = rotate_tiles if self.views and self.views[self.index].key == "raw" else clockwise
         self.display = turn(self._base_display, self.turns)
         self.sensor = turn(self._base_sensor, self.turns)
+        self.clip_mask = clockwise(self._base_mask, self.turns)
 
     def _linear(self):
         method = self.demo_var.get()
@@ -528,58 +768,49 @@ class _Viewer:
         return cached
 
     def _toggle_gamma(self) -> None:
-        if self.views[self.index].key != "raw":
+        if not self.views or self.views[self.index].key != "raw":
             return
         self._region_text = None
-        self._refresh_display()
+        self._request_picture()
+
+    def _toggle_clip(self) -> None:
         self._render()
-        self._show_readout()
 
     def _change_color(self) -> None:
         if not self.views or self.views[self.index].key != "camera":
             return
         self._region_text = None
-        self._refresh_display()
-        self._render()
-        self._show_readout()
-        self._refresh_histogram()
+        self._request_picture()
 
     def _change_demo(self) -> None:
         if not self.views or self.views[self.index].key != "camera":
             return
         self.selection = None
         self._region_text = None
-        self._refresh_display()
         self.fitted = True
         self.zoom_var.set("Fit")
-        self._fit()
-        self._update_tools()
         self._set_readout("", "")
-        self._refresh_histogram()
+        self._request_picture()
 
     def _update_tools(self) -> None:
         viewing = self._viewing_image()
         key = self.views[self.index].key if viewing else ""
-        for widget in (
-            self.gamma_button,
-            self.space_combo,
-            self.demo_combo,
-            self.clip_button,
-            self.rotate_button,
-        ):
+        for widget in (self.gamma_button, self.space_combo, self.demo_combo, self.clip_button):
             widget.pack_forget()
         if key == "raw":
             self.gamma_button.pack(side=tk.LEFT, padx=2)
-            self.rotate_button.pack(side=tk.LEFT, padx=2)
-        elif key == "camera":
+            self.sensor_line.grid(row=0, column=1, sticky="ew")
+        else:
+            self.sensor_line.delete("all")
+            self.sensor_line.grid_remove()
+        if key == "camera":
             self.space_combo.pack(side=tk.LEFT, padx=2)
             self.demo_combo.pack(side=tk.LEFT, padx=2)
             self.clip_button.pack(side=tk.LEFT, padx=2)
-            self.rotate_button.pack(side=tk.LEFT, padx=2)
-        elif key == "jpeg":
-            self.rotate_button.pack(side=tk.LEFT, padx=2)
-        self.zoom_combo.configure(state="readonly" if viewing else "disabled")
-        if self.frame is not None:
+        state = "readonly" if viewing else "disabled"
+        self.zoom_combo.configure(state=state)
+        self.rotate_button.configure(state=tk.NORMAL if viewing else tk.DISABLED)
+        if self.display is not None:
             height, width = self.display.shape[:2]
             self.resolution.config(text=f"{width} x {height}")
 
@@ -591,6 +822,8 @@ class _Viewer:
         return width, height
 
     def _configure(self, _event) -> None:
+        if self.display is None:
+            return
         if self.fitted:
             self._fit()
         else:
@@ -696,9 +929,50 @@ class _Viewer:
         self._set_readout("", "")
         self._refresh_histogram()
 
-    def _set_readout(self, place: str, colors: str) -> None:
+    def _set_readout(
+        self,
+        place: str = "",
+        colors: str = "",
+        sensor: float | None = None,
+        black: int | None = None,
+    ) -> None:
         self.place_label.config(text=place)
         self.color_label.config(text=colors)
+        self._sensor_mark = (sensor, black)
+        self._draw_sensor(sensor, black)
+
+    def _redraw_sensor(self, _event=None) -> None:
+        sensor, black = self._sensor_mark
+        self._draw_sensor(sensor, black)
+
+    def _draw_sensor(self, value: float | None, black: int | None) -> None:
+        canvas = self.sensor_line
+        canvas.delete("all")
+        if (
+            value is None
+            or black is None
+            or self.frame is None
+            or not self.views
+            or self.views[self.index].key != "raw"
+        ):
+            return
+        white = int(self.frame.white_level)
+        width = canvas.winfo_width()
+        if width <= 1:
+            width = 280
+        y = 11
+        gap = 6
+        label = canvas.create_text(2, y, text="Sensor:", anchor="w", fill=_FG)
+        label_right = canvas.bbox(label)[2]
+        black_item = canvas.create_text(label_right + gap, y, text=str(black), anchor="w", fill=_FG)
+        black_right = canvas.bbox(black_item)[2]
+        white_item = canvas.create_text(width - 2, y, text=str(white), anchor="e", fill=_FG)
+        white_left = canvas.bbox(white_item)[0]
+        left = black_right + gap
+        right = max(white_left - gap, left + 8)
+        canvas.create_line(left, y, right, y, fill="#9a9a9a", width=2)
+        mark = left + sensor_fraction(value, black, white) * (right - left)
+        canvas.create_line(mark, y - 6, mark, y + 6, fill="#ffdd33", width=2)
 
     def _show_readout(self) -> None:
         if self.selection is None:
@@ -712,28 +986,40 @@ class _Viewer:
         iy = int(np.floor(y))
         height, width = self.display.shape[:2]
         if ix < 0 or iy < 0 or ix >= width or iy >= height:
-            return "", ""
+            return "", "", None, None
         kind = self.views[self.index].key
         if kind == "camera":
             shown = self._shown_linear()
+            matrix = self.cam_to_xyz
+            if matrix is None or np.ndim(matrix) < 2 or shown.shape[:2] != self.display.shape[:2]:
+                return "", "", None, None
             rgb = linear_colorspace(
                 shown[iy, ix].astype(np.float64),
                 self.cam_to_xyz,
                 self.space_var.get(),
             )
-            return format_readout("camera", (ix, iy), rgb, space=self.space_var.get())
+            place, colors = format_readout("camera", (ix, iy), rgb, space=self.space_var.get())
+            return place, colors, None, None
         if kind == "raw":
-            return format_readout("raw", (ix, iy), self.display[iy, ix], float(self.sensor[iy, ix]))
-        return format_readout("jpeg", (ix, iy), self.display[iy, ix])
+            if self.sensor is None or tuple(self.sensor.shape[:2]) != (height, width):
+                return "", "", None, None
+            place, colors = format_readout("raw", (ix, iy), self.display[iy, ix])
+            return place, colors, float(self.sensor[iy, ix]), plane_black(
+                self.frame, _quadrant(ix, iy, height, width)
+            )
+        place, colors = format_readout("jpeg", (ix, iy), self.display[iy, ix])
+        return place, colors, None, None
 
     def _region_readout(self) -> tuple[str, str]:
         height, width = self.display.shape[:2]
         bounds = pixel_bounds(self.selection, height, width)
         if bounds is None:
-            return "", ""
+            return "", "", None, None
         x0, y0, x1, y1 = bounds
         kind = self.views[self.index].key
         if kind == "camera":
+            if self.cam_to_xyz is None or np.ndim(self.cam_to_xyz) < 2:
+                return "", "", None, None
             shown = self._shown_linear()
             linear = linear_colorspace(
                 shown[y0:y1, x0:x1],
@@ -741,14 +1027,24 @@ class _Viewer:
                 self.space_var.get(),
             )
             rgb = np.asarray(linear, dtype=np.float64).reshape(-1, 3).mean(axis=0)
-            return format_readout("camera", bounds, rgb, space=self.space_var.get())
+            place, colors = format_readout("camera", bounds, rgb, space=self.space_var.get())
+            return place, colors, None, None
         rgb = self.display[y0:y1, x0:x1].reshape(-1, 3).mean(axis=0)
-        sensor = float(self.sensor[y0:y1, x0:x1].mean()) if kind == "raw" else None
-        return format_readout(kind, bounds, rgb, sensor)
+        place, colors = format_readout(kind, bounds, rgb)
+        if kind != "raw" or self.sensor is None or tuple(self.sensor.shape[:2]) != (height, width):
+            return place, colors, None, None
+        return (
+            place,
+            colors,
+            float(self.sensor[y0:y1, x0:x1].mean()),
+            plane_black(self.frame, _quadrant((x0 + x1) // 2, (y0 + y1) // 2, height, width)),
+        )
 
     def _render(self) -> None:
+        if self.display is None:
+            return
         width, height = self._canvas_size()
-        self.photo = ImageTk.PhotoImage(Image.fromarray(self._viewport(width, height)))
+        self.photo = ImageTk.PhotoImage(Image.fromarray(self._viewport(width, height)), master=self.root)
         self.canvas.delete("all")
         self.canvas.create_image(0, 0, image=self.photo, anchor=tk.NW)
         if self.selection is None:
@@ -769,7 +1065,14 @@ class _Viewer:
         bottom = min(image_height, int(np.ceil(y1)))
         if left >= right or top >= bottom:
             return canvas
-        crop = np.ascontiguousarray(self.display[top:bottom, left:right])
+        crop = np.array(self.display[top:bottom, left:right], copy=True)
+        if (
+            self.clip_var.get()
+            and self.clip_mask is not None
+            and self.views
+            and self.views[self.index].key == "camera"
+        ):
+            crop[self.clip_mask[top:bottom, left:right]] = (255, 0, 0)
         out_w = max(1, int(round((min(x1, image_width) - max(x0, 0)) * self.scale)))
         out_h = max(1, int(round((min(y1, image_height) - max(y0, 0)) * self.scale)))
         out_w = min(out_w, width)
@@ -789,21 +1092,45 @@ class _Viewer:
         return canvas
 
     def current_histograms(self):
+        return self._charts
+
+    def _request_histogram(self) -> None:
         if self.frame is None or not self.views or self.views[self.index].key != "camera":
-            return ()
+            self._charts = ()
+            self._draw_mini()
+            if self.histogram_window is not None:
+                self.histogram_window.refresh()
+            return
         image = self._shown_linear()
         if image is None:
-            return ()
-        if self.selection is not None:
-            bounds = pixel_bounds(self.selection, image.shape[0], image.shape[1])
-            if bounds is None:
-                image = image[0:0]
-            else:
-                x0, y0, x1, y1 = bounds
-                image = image[y0:y1, x0:x1]
+            return
         space = self.space_var.get()
-        linear = linear_colorspace(image, self.cam_to_xyz, space)
-        return camera_histograms(display_codes(linear, space))
+        matrix = self.cam_to_xyz
+        selection = self.selection
+
+        def work(cancel):
+            sample = image
+            if selection is not None:
+                bounds = pixel_bounds(selection, sample.shape[0], sample.shape[1])
+                if bounds is None:
+                    sample = sample[0:0]
+                else:
+                    x0, y0, x1, y1 = bounds
+                    sample = sample[y0:y1, x0:x1]
+            if cancel.is_set():
+                return None
+            colored = linear_colorspace(sample, matrix, space)
+            if cancel.is_set():
+                return None
+            return camera_histograms(display_codes(colored, space))
+
+        def done(charts) -> None:
+            self._charts = charts
+            self._draw_mini()
+            if self.histogram_window is not None:
+                self.histogram_window.refresh()
+
+        self._begin_job(work, done)
 
     def selection_label(self) -> str:
         if self.selection is None:
@@ -822,9 +1149,7 @@ class _Viewer:
         self.histogram_window = _HistogramWindow(self)
 
     def _refresh_histogram(self) -> None:
-        self._draw_mini()
-        if self.histogram_window is not None:
-            self.histogram_window.refresh()
+        self._request_histogram()
 
     def _draw_mini(self) -> None:
         self.mini.delete("all")
@@ -843,7 +1168,10 @@ class _Viewer:
         _set_text(self.file_text, format_contents(self.contents))
         _set_text(self.raw_text, format_frame(self.frame))
         self.meta_table.delete(*self.meta_table.get_children())
-        for index, row in enumerate(read_metadata(self.path)):
+        if self._metadata_error:
+            self.meta_table.insert("", tk.END, values=("", "ExifTool", self._metadata_error))
+            return
+        for index, row in enumerate(self._metadata_rows or ()):
             self.meta_table.insert(
                 "",
                 tk.END,

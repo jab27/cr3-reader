@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import io
+import threading
+import time
 import tkinter as tk
 import unittest
 from contextlib import redirect_stdout
@@ -16,12 +18,16 @@ from cr3read.color import (
     _D50_FROM_D65,
     _PROPHOTO_TO_XYZ,
     camera_histograms,
+    apply_clip,
+    camera_to_xyz_matrix,
     clip_mask,
     display_codes,
     format_readout,
     linear_colorspace,
     mean_values,
     nearest_linear,
+    plane_black,
+    sensor_fraction,
     raw_collage,
     raw_histograms,
 )
@@ -150,14 +156,17 @@ class ReadoutTests(unittest.TestCase):
         self.assertEqual(int(sensor[0, 2]), 1)
         self.assertEqual(
             format_readout("raw", (2, 0), rgb[0, 2], float(sensor[0, 2])),
-            ("2, 0", "R 0  G 17  B 0   sensor 1"),
+            ("2, 0", "R 0  G 17  B 0"),
         )
         mean_rgb = mean_values(rgb, (0, 0, 2, 2))
-        mean_sensor = float(mean_values(sensor, (0, 0, 2, 2))[0])
         self.assertEqual(
-            format_readout("raw", (0, 0, 2, 2), mean_rgb, mean_sensor),
-            ("[(0, 0) - (2, 2)]", "R 85.0  G 0.0  B 0.0   sensor 5.0"),
+            format_readout("raw", (0, 0, 2, 2), mean_rgb),
+            ("[(0, 0) - (2, 2)]", "R 85.0  G 0.0  B 0.0"),
         )
+        self.assertEqual(sensor_fraction(1, 0, 15), 1 / 15)
+        self.assertEqual(sensor_fraction(-3, 0, 15), 0.0)
+        self.assertEqual(sensor_fraction(40, 0, 15), 1.0)
+        self.assertEqual(plane_black(frame, 0), 0)
         toned, same_sensor = raw_collage(frame, gamma=True)
         self.assertFalse(np.array_equal(toned[0, 2], rgb[0, 2]))
         self.assertEqual(int(same_sensor[0, 2]), int(sensor[0, 2]))
@@ -171,20 +180,14 @@ class InformationTests(unittest.TestCase):
         self.assertIn("indhold:", format_contents(contents))
         self.assertIn("mønster:", format_frame(frame))
         rows = read_metadata(path)
-        model = next(row for row in rows if row.identifier == "CMT1:272")
-        self.assertEqual(model.description, "Kameramodel")
-        self.assertTrue(model.value)
-        exposure = next(row for row in rows if row.identifier == "CMT2:33434")
-        self.assertEqual(exposure.description, "Lukkertid")
-        self.assertEqual(
-            next(row for row in rows if row.identifier == "CMT2:36880").description,
-            "Tidsforskydning",
+        exposure = next(
+            row for row in rows if row.description == "Exposure Time" and row.value == "1/25"
         )
-        self.assertEqual(
-            next(row for row in rows if row.identifier == "CMT3:149").description,
-            "Objektiv",
+        self.assertIn(":", exposure.identifier)
+        self.assertFalse(exposure.value.isdigit())
+        self.assertFalse(
+            any(row.identifier.split(":", 1)[0] in {"File", "System", "ExifTool"} for row in rows)
         )
-        self.assertTrue(any(not row.identifier.startswith("CMT") for row in rows))
 
     def test_clockwise_quarter_turn(self) -> None:
         image = np.array([[1, 2], [3, 4]])
@@ -227,13 +230,17 @@ class SizeTests(unittest.TestCase):
         )
         root = tk.Tk()
         viewer = _Viewer(root, IMAGES / "_38A5551.CR3", frame, (), None, None)
-        root.update()
+        viewer.wait_idle(root)
         self.assertNotIn("1:1", viewer.zoom_combo.cget("values"))
+        shown = Path(viewer.path_label.cget("text"))
+        self.assertTrue(shown.is_absolute())
+        self.assertEqual(shown, (IMAGES / "_38A5551.CR3").parent.resolve())
         viewer.notebook.select(1)
-        root.update()
+        viewer.wait_idle(root)
         self.assertEqual(viewer.resolution.cget("text"), "1 x 1")
         viewer.demo_var.set("Nærmeste nabo")
         viewer._change_demo()
+        viewer.wait_idle(root)
         self.assertEqual(viewer.resolution.cget("text"), "2 x 2")
         root.destroy()
 
@@ -243,8 +250,9 @@ class WindowTests(unittest.TestCase):
         path = IMAGES / "_38A5551.CR3"
         root = tk.Tk()
         viewer = _Viewer(root, path, load_cr3(path), read_contents(path), None, None)
-        root.update()
+        viewer.wait_idle(root)
         self.assertTrue(viewer.gamma_button.winfo_ismapped())
+        self.assertEqual(str(viewer.rotate_button.cget("state")), "normal")
         self.assertFalse(viewer.space_combo.winfo_ismapped())
         self.assertEqual(viewer.mini.find_all(), ())
         before = viewer.display
@@ -254,9 +262,23 @@ class WindowTests(unittest.TestCase):
             viewer.display[:tile_w, :tile_h],
             clockwise(before[:tile_h, :tile_w], 1),
         )
+        place, colors, sensor, black = viewer._pixel_text(0, 0)
+        viewer._set_readout(place, colors, sensor, black)
+        self.assertEqual(viewer.sensor_line.master, viewer.resolution.master)
+        self.assertEqual(int(viewer.resolution.grid_info()["column"]), 0)
+        self.assertEqual(int(viewer.sensor_line.grid_info()["column"]), 1)
+        texts = [
+            viewer.sensor_line.itemcget(item, "text")
+            for item in viewer.sensor_line.find_all()
+            if viewer.sensor_line.type(item) == "text"
+        ]
+        self.assertEqual(set(texts), {"Sensor:", str(black), str(viewer.frame.white_level)})
+        self.assertNotIn("sensor", colors)
         viewer.notebook.select(1)
-        root.update()
+        viewer.wait_idle(root)
         self.assertEqual(viewer.views[viewer.index].key, "camera")
+        self.assertEqual(viewer.sensor_line.find_all(), ())
+        self.assertTrue(viewer.resolution.cget("text"))
         self.assertTrue(viewer.space_combo.winfo_ismapped())
         self.assertTrue(viewer.demo_combo.winfo_ismapped())
         self.assertFalse(viewer.gamma_button.winfo_ismapped())
@@ -265,8 +287,113 @@ class WindowTests(unittest.TestCase):
         viewer.notebook.select(names.index("Råbillede"))
         root.update()
         self.assertEqual(viewer.notebook.tab(viewer.notebook.select(), "text"), "Råbillede")
-        self.assertFalse(viewer.rotate_button.winfo_ismapped())
+        self.assertEqual(str(viewer.rotate_button.cget("state")), "disabled")
         self.assertEqual(str(viewer.zoom_combo.cget("state")), "disabled")
+        root.destroy()
+
+    def test_folder_path_is_absolute(self) -> None:
+        root = tk.Tk()
+        viewer = _Viewer(root, None, None, (), None, None)
+        viewer._fill_files(Path("."))
+        shown = Path(viewer.path_label.cget("text"))
+        self.assertTrue(shown.is_absolute())
+        self.assertEqual(shown, Path.cwd().resolve())
+        root.destroy()
+
+    def test_spinner_sits_on_the_canvas(self) -> None:
+        root = tk.Tk()
+        viewer = _Viewer(root, None, None, (), None, None)
+        viewer._show_spinner()
+        root.update()
+        self.assertIs(viewer.spinner.master, viewer.canvas)
+        self.assertEqual(viewer.spinner.winfo_manager(), "place")
+        viewer._hide_spinner()
+        root.update()
+        self.assertEqual(viewer.spinner.winfo_manager(), "")
+        root.destroy()
+
+
+class OverlayTests(unittest.TestCase):
+    def test_red_follows_the_mask_and_leaves_the_stored_picture(self) -> None:
+        source = np.zeros((2, 2, 3), dtype=np.uint8)
+        source[0, 0] = (10, 20, 30)
+        source[0, 1] = (1, 2, 3)
+        mask = np.array([[True, False], [False, True]])
+        painted = apply_clip(source, mask)
+        self.assertEqual(tuple(painted[0, 0]), (255, 0, 0))
+        self.assertEqual(tuple(painted[0, 1]), (1, 2, 3))
+        self.assertEqual(tuple(source[0, 0]), (10, 20, 30))
+
+        frame = RawFrame(
+            np.array([[10, 20], [30, 40]], dtype=np.uint16),
+            "RGGB",
+            "RGBG",
+            (0, 0, 0, 0),
+            40,
+            (1.0, 1.0, 1.0, 1.0),
+            np.eye(4, 3),
+        )
+        root = tk.Tk()
+        viewer = _Viewer(root, IMAGES / "_38A5551.CR3", frame, (), None, None)
+        viewer.wait_idle(root)
+        viewer.notebook.select(1)
+        viewer.wait_idle(root)
+        matrix = camera_to_xyz_matrix(np.eye(4, 3))
+        xyz = np.array([0.0, 1.0, 0.0], dtype=np.float64) @ _ADOBE_TO_XYZ.T
+        camera = xyz @ np.linalg.inv(matrix.T)
+        viewer.camera_linear = np.asarray(camera, dtype=np.float32).reshape(1, 1, 3)
+        viewer.space_var.set("sRGB")
+        viewer._change_color()
+        viewer.wait_idle(root)
+        self.assertTrue(bool(viewer.clip_mask[0, 0]))
+        stored = viewer._base_display.copy()
+        viewer.scale = 1
+        viewer.offset = (0, 0)
+        viewer.clip_var.set(True)
+        viewer._toggle_clip()
+        np.testing.assert_array_equal(viewer._base_display, stored)
+        self.assertEqual(tuple(viewer._viewport(1, 1)[0, 0]), (255, 0, 0))
+        viewer.space_var.set("Adobe RGB")
+        viewer._change_color()
+        viewer.wait_idle(root)
+        self.assertFalse(bool(viewer.clip_mask[0, 0]))
+        viewer.clip_var.set(True)
+        viewer.scale = 1
+        viewer.offset = (0, 0)
+        plain = viewer._viewport(1, 1)
+        np.testing.assert_array_equal(plain, viewer._base_display)
+        root.destroy()
+
+    def test_a_cancelled_job_does_not_replace_the_picture(self) -> None:
+        frame = RawFrame(
+            np.array([[10, 20], [30, 40]], dtype=np.uint16),
+            "RGGB",
+            "RGBG",
+            (0, 0, 0, 0),
+            40,
+            (1.0, 1.0, 1.0, 1.0),
+            np.eye(4, 3),
+        )
+        root = tk.Tk()
+        viewer = _Viewer(root, IMAGES / "_38A5551.CR3", frame, (), None, None)
+        viewer.wait_idle(root)
+        kept = viewer.display.copy()
+        started = threading.Event()
+
+        def work(cancel):
+            started.set()
+            while not cancel.is_set():
+                time.sleep(0.01)
+            return "forkastet"
+
+        def done(_result) -> None:
+            viewer.display = np.zeros((1, 1, 3), dtype=np.uint8)
+
+        viewer._begin_job(work, done)
+        self.assertTrue(started.wait(2))
+        viewer._cancel_current()
+        viewer.wait_idle(root)
+        np.testing.assert_array_equal(viewer.display, kept)
         root.destroy()
 
 
