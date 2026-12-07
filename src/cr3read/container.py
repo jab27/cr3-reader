@@ -33,6 +33,46 @@ class ContentItem:
     height: int | None = None
 
 
+def has_dual_raw(path: str | Path) -> bool:
+    """True when the CR3 ``moov`` box lists CRX_DUAL as track 5."""
+    file_path = Path(path)
+    with file_path.open("rb") as handle:
+        while True:
+            header = handle.read(8)
+            if len(header) < 8:
+                return False
+            size = int.from_bytes(header[:4], "big")
+            name = header[4:8]
+            if size == 1:
+                extra = handle.read(8)
+                if len(extra) < 8:
+                    return False
+                size = int.from_bytes(extra, "big")
+                payload = size - 16
+            elif size == 0:
+                payload = -1
+            else:
+                payload = size - 8
+            if payload < 0:
+                return False
+            if name == b"moov":
+                data = handle.read(payload)
+                return _moov_has_dual(data)
+            handle.seek(payload, 1)
+
+
+def _moov_has_dual(data: bytes) -> bool:
+    start = 0
+    while True:
+        index = data.find(b"CCDT", start)
+        if index < 0 or index + 20 > len(data):
+            return False
+        track = int.from_bytes(data[index + 16 : index + 20], "big")
+        if track == 5:
+            return True
+        start = index + 4
+
+
 def read_contents(path: str | Path) -> tuple[ContentItem, ...]:
     """Return the file-type, metadata, previews, and raw-data sections."""
     file_path = Path(path)

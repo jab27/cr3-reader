@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import io
+import math
 import queue
+import string
 import threading
 import tkinter as tk
 from pathlib import Path
@@ -11,7 +13,7 @@ from tkinter import filedialog, messagebox
 
 import numpy as np
 import tkinter.ttk as ttk
-from PIL import Image, ImageTk
+from PIL import Image, ImageDraw, ImageTk
 
 from cr3read.color import (
     DEMOSAIC,
@@ -32,7 +34,7 @@ from cr3read.color import (
     raw_collage,
     sensor_fraction,
 )
-from cr3read.container import ContentItem, format_contents, read_contents
+from cr3read.container import ContentItem, format_contents, has_dual_raw, read_contents
 from cr3read.info import format_frame, read_metadata
 from cr3read.load import RawFrame, load_cr3
 from cr3read.views import ImageView, image_views
@@ -47,6 +49,89 @@ _PANEL = "#2a2a2a"
 _INFO_TABS = ("Filindhold", "Råbillede", "Metadata")
 _ZOOM_CHOICES = ("10 %", "25 %", "50 %", "100 %", "Fit")
 _ZOOM_SCALE = {"10 %": 0.10, "25 %": 0.25, "50 %": 0.50, "100 %": 1.0}
+
+
+def _agent_log(hypothesis: str, location: str, message: str, data: dict) -> None:
+    # region agent log
+    try:
+        import json
+        import time
+
+        payload = {
+            "sessionId": "46bb7c",
+            "hypothesisId": hypothesis,
+            "location": location,
+            "message": message,
+            "data": data,
+            "timestamp": int(time.time() * 1000),
+        }
+        with open(r"C:\Users\jab\Grok Repo\cr3-reader\.cursor\debug-46bb7c.log", "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(payload, default=str) + "\n")
+    except Exception:
+        pass
+    # endregion
+
+
+def _rotate_icon(master: tk.Misc, dim: bool = False) -> ImageTk.PhotoImage:
+    """Clockwise arrow on a 50 percent dark disc. Dim when no picture is shown."""
+    size = 28
+    image = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+    plate = 64 if dim else 128
+    ink = 90 if dim else 255
+    draw.ellipse((0, 0, size - 1, size - 1), fill=(0x1E, 0x1E, 0x1E, plate))
+    color = (0xE6, 0xE6, 0xE6, ink)
+    center = (size - 1) / 2
+    radius = size * 0.30
+    box = (center - radius, center - radius, center + radius, center + radius)
+    draw.arc(box, start=20, end=300, fill=color, width=2)
+    angle = math.radians(300)
+    end_x = center + radius * math.cos(angle)
+    end_y = center + radius * math.sin(angle)
+    tangent_x, tangent_y = -math.sin(angle), math.cos(angle)
+    normal_x, normal_y = -tangent_y, tangent_x
+    tip = (end_x + tangent_x * 7, end_y + tangent_y * 7)
+    side_a = (end_x + normal_x * 4.5, end_y + normal_y * 4.5)
+    side_b = (end_x - normal_x * 4.5, end_y - normal_y * 4.5)
+    draw.polygon([tip, side_a, side_b], fill=color)
+    return ImageTk.PhotoImage(image, master=master)
+
+
+def _claim_windows_taskbar() -> None:
+    """Let the window icon replace Python's icon on the Windows taskbar."""
+    import sys
+
+    if sys.platform != "win32":
+        return
+    import ctypes
+
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("jab27.cr3read")
+
+
+def _install_window_icon(root: tk.Misc) -> None:
+    """Bayer tile for the title bar and the taskbar."""
+    photos = []
+    cells = (
+        (192, 48, 48),
+        (46, 139, 87),
+        (46, 139, 87),
+        (64, 96, 192),
+    )
+    for size in (16, 32, 48):
+        image = Image.new("RGB", (size, size), (0x1E, 0x1E, 0x1E))
+        draw = ImageDraw.Draw(image)
+        half = size // 2
+        boxes = (
+            (0, 0, half, half),
+            (half, 0, size, half),
+            (0, half, half, size),
+            (half, half, size, size),
+        )
+        for box, color in zip(boxes, cells, strict=True):
+            draw.rectangle(box, fill=color)
+        photos.append(ImageTk.PhotoImage(image, master=root))
+    root.iconphoto(True, *photos)
+    root._bayer_icons = photos
 
 
 def _quadrant(x: int, y: int, height: int, width: int) -> int:
@@ -112,6 +197,7 @@ def _apply_dark(root: tk.Misc) -> None:
     style.configure("TCombobox", fieldbackground=_PANEL, background=_PANEL, foreground=_FG)
     style.map("TCombobox", fieldbackground=[("readonly", _PANEL)], foreground=[("readonly", _FG)])
     root.configure(bg=_BG)
+    _install_window_icon(root)
 
 
 def ask_cr3_path(parent: tk.Misc | None = None) -> str | None:
@@ -138,31 +224,44 @@ def show_images(
     contents: tuple[ContentItem, ...],
     pick_path=None,
     on_loaded=None,
+    prefer_dual: bool = False,
 ) -> None:
     """Open the viewer on one file."""
+    _claim_windows_taskbar()
     root = tk.Tk()
-    _Viewer(root, Path(path), frame, contents, pick_path, on_loaded)
+    _Viewer(root, Path(path), frame, contents, pick_path, on_loaded, prefer_dual)
     root.mainloop()
 
 
-def show_browser(on_loaded=None) -> None:
+def show_browser(on_loaded=None, prefer_dual: bool = False) -> None:
     """Open the viewer with the file list and no picture yet."""
+    _claim_windows_taskbar()
     root = tk.Tk()
-    _Viewer(root, None, None, (), None, on_loaded)
+    _Viewer(root, None, None, (), None, on_loaded, prefer_dual)
     root.mainloop()
 
 
 class _Viewer:
-    def __init__(self, root, path, frame, contents, pick_path, on_loaded):
+    def __init__(self, root, path, frame, contents, pick_path, on_loaded, prefer_dual: bool = False):
         self.root = root
         self.path = Path(path) if path is not None else None
         self.frame = frame
+        self.prefer_dual = prefer_dual
+        self.dual_frame = None
+        self.dual_linear = None
+        self._dual_demo_cache: dict[str, np.ndarray] = {}
         self.contents = contents
         self.pick_path = pick_path
         self.on_loaded = on_loaded
         self.folder = (self.path.parent if self.path is not None else Path.cwd()).resolve()
-        self.views = image_views(contents)
+        self.dual = bool(self.path is not None and self.path.is_file() and has_dual_raw(self.path))
+        self.views = image_views(contents, self.dual)
         self.index = 0
+        if prefer_dual:
+            for index, view in enumerate(self.views):
+                if view.key == "raw-dual":
+                    self.index = index
+                    break
         self.display = np.zeros((1, 1, 3), dtype=np.uint8)
         self.sensor = None
         self.camera_linear = None
@@ -198,7 +297,7 @@ class _Viewer:
         self.sensor = None
         self.photo = None
         self.histogram_window = None
-        self.root.title(self.path.name if self.path is not None else "CR3")
+        self.root.title(self._window_title())
         self._build()
         self._show_current()
 
@@ -206,8 +305,11 @@ class _Viewer:
         _apply_dark(self.root)
         side = ttk.Frame(self.root)
         side.pack(side=tk.LEFT, fill=tk.Y)
-        self.path_label = ttk.Label(side, anchor="w")
-        self.path_label.pack(fill=tk.X, padx=6, pady=(6, 0))
+        self.folder_tree = ttk.Treeview(side, show="tree", selectmode="browse")
+        self.folder_tree.pack(fill=tk.BOTH, expand=True, padx=6, pady=(6, 0))
+        self.folder_tree.bind("<<TreeviewOpen>>", self._open_folder_node)
+        self.folder_tree.bind("<<TreeviewSelect>>", self._choose_folder)
+        self.folder_tree.bind("<F5>", self._refresh_lists)
         self.file_list = tk.Listbox(
             side,
             bg="#252525",
@@ -220,26 +322,27 @@ class _Viewer:
         )
         self.file_list.pack(fill=tk.BOTH, expand=True, padx=6, pady=(6, 0))
         self.file_list.bind("<<ListboxSelect>>", self._choose_entry)
-        zoom_row = ttk.Frame(side)
-        zoom_row.pack(fill=tk.X, padx=6, pady=6)
-        ttk.Label(zoom_row, text="Zoom").pack(side=tk.LEFT)
-        self.zoom_var = tk.StringVar(value="Fit")
-        self.zoom_combo = ttk.Combobox(
-            zoom_row,
-            textvariable=self.zoom_var,
-            values=_ZOOM_CHOICES,
-            state="readonly",
-            width=8,
-        )
-        self.zoom_combo.pack(side=tk.LEFT, padx=(8, 0))
-        self.zoom_combo.bind("<<ComboboxSelected>>", self._choose_zoom)
-        self.rotate_button = ttk.Button(zoom_row, text="Drej", command=self._rotate)
-        self.rotate_button.pack(side=tk.LEFT, padx=(8, 0))
+        self.file_list.bind("<F5>", self._refresh_lists)
+        self._seed_drives()
         hist = ttk.Frame(side)
         hist.pack(fill=tk.X, padx=6, pady=(0, 6))
-        self.mini = tk.Canvas(hist, width=238, height=90, bg=_BG, highlightthickness=0)
+        self.mini = tk.Canvas(hist, width=238, height=90, bg="#252525", highlightthickness=0)
         self.mini.pack(fill=tk.X)
-        self.expand_hist = ttk.Button(hist, text="⤢", width=3, command=self._open_histogram)
+        self.mini.bind("<Button-1>", lambda _event: self._open_histogram())
+        self.expand_hist = tk.Button(
+            hist,
+            text="⤢",
+            command=self._open_histogram,
+            bg="#252525",
+            fg=_FG,
+            activebackground="#252525",
+            activeforeground=_FG,
+            relief=tk.FLAT,
+            borderwidth=0,
+            highlightthickness=0,
+            padx=2,
+            pady=0,
+        )
         self.expand_hist.place(relx=1.0, x=-6, y=4, anchor="ne")
         self._fill_files(self.folder)
 
@@ -274,6 +377,8 @@ class _Viewer:
             highlightthickness=0,
         )
         self.canvas.pack(fill=tk.BOTH, expand=True)
+        self.rotate_icon = _rotate_icon(self.root)
+        self.rotate_icon_dim = _rotate_icon(self.root, dim=True)
         self._sensor_mark = (None, None)
         size_row = ttk.Frame(self.picture)
         size_row.pack(fill=tk.X, padx=8)
@@ -295,7 +400,16 @@ class _Viewer:
         self.place_label.grid(row=0, column=0, sticky="ew")
         self.color_label = ttk.Label(status, anchor="center")
         self.color_label.grid(row=0, column=1, sticky="ew")
-        ttk.Label(status).grid(row=0, column=2, sticky="ew")
+        self.zoom_var = tk.StringVar(value="Fit")
+        self.zoom_combo = ttk.Combobox(
+            status,
+            textvariable=self.zoom_var,
+            values=_ZOOM_CHOICES,
+            state="readonly",
+            width=8,
+        )
+        self.zoom_combo.grid(row=0, column=2, sticky="e")
+        self.zoom_combo.bind("<<ComboboxSelected>>", self._choose_zoom)
 
         self.file_text = _scroll_text(self.notebook)
         self.raw_text = _scroll_text(self.notebook)
@@ -333,6 +447,8 @@ class _Viewer:
         self.root.bind("<KeyRelease-Shift_L>", lambda _event: self._set_shift(False))
         self.root.bind("<KeyRelease-Shift_R>", lambda _event: self._set_shift(False))
         self.notebook.bind("<<NotebookTabChanged>>", self._tab_changed)
+        self.root.bind_all("<F5>", self._refresh_lists)
+        self.root.bind("<Destroy>", self._forget_refresh, add="+")
 
     def _show_current(self) -> None:
         if self.frame is None:
@@ -497,6 +613,7 @@ class _Viewer:
             return
         selected = self.notebook.index(self.notebook.select())
         if selected >= len(self.views):
+            self._close_histogram()
             self.picture.pack_forget()
             self._update_tools()
             self._draw_mini()
@@ -515,35 +632,181 @@ class _Viewer:
         if selected < len(self._image_frames):
             self.picture.pack(in_=self._image_frames[selected], fill=tk.BOTH, expand=True)
 
+    def _window_title(self) -> str:
+        return self.path.name if self.path is not None else "CR3"
+
+    def _view_key(self) -> str:
+        if not self.views:
+            return ""
+        return self.views[self.index].key
+
+    def _is_bayer(self, key: str | None = None) -> bool:
+        if key is None:
+            key = self._view_key()
+        return key in {"raw", "raw-dual"}
+
+    def _is_camera(self, key: str | None = None) -> bool:
+        if key is None:
+            key = self._view_key()
+        return key in {"camera", "camera-dual"}
+
+    def _active_shot(self, key: str | None = None) -> int:
+        if key is None:
+            key = self._view_key()
+        return 1 if key in {"raw-dual", "camera-dual"} else 0
+
+    def _active_frame(self):
+        if self._active_shot() == 1:
+            return self.dual_frame
+        return self.frame
+
     def _viewing_image(self) -> bool:
         if self.frame is None or not self.views or not self.notebook.select():
             return False
         return self.notebook.index(self.notebook.select()) < len(self.views)
 
+    def _seed_drives(self) -> None:
+        for letter in string.ascii_uppercase:
+            drive = Path(f"{letter}:/")
+            if drive.exists():
+                self._add_folder_node("", drive)
+
+    def _folder_iid(self, folder: Path) -> str:
+        return folder.resolve().as_posix()
+
+    def _add_folder_node(self, parent: str, folder: Path) -> str:
+        iid = self._folder_iid(folder)
+        if self.folder_tree.exists(iid):
+            return iid
+        label = str(folder) if folder.parent == folder else folder.name
+        self.folder_tree.insert(parent, "end", iid=iid, text=label)
+        self.folder_tree.insert(iid, "end", iid=f"dummy:{iid}", text="")
+        return iid
+
+    def _populate_children(self, folder: Path) -> None:
+        iid = self._folder_iid(folder)
+        dummy = f"dummy:{iid}"
+        if not self.folder_tree.exists(dummy):
+            return
+        self.folder_tree.delete(dummy)
+        self._reload_children(folder)
+
+    def _reload_children(self, folder: Path) -> None:
+        iid = self._folder_iid(folder)
+        if not self.folder_tree.exists(iid):
+            return
+        try:
+            children = sorted(
+                (item for item in folder.iterdir() if item.is_dir()),
+                key=lambda item: item.name.lower(),
+            )
+        except OSError:
+            return
+        listed = []
+        for child in children:
+            child_iid = self._folder_iid(child)
+            if child_iid == iid:
+                continue
+            if self.folder_tree.exists(child_iid) and self.folder_tree.parent(child_iid) != iid:
+                continue
+            listed.append(child_iid)
+        wanted = set(listed)
+        for child_iid in list(self.folder_tree.get_children(iid)):
+            if child_iid not in wanted:
+                self.folder_tree.delete(child_iid)
+        for index, child_iid in enumerate(listed):
+            self._add_folder_node(iid, Path(child_iid))
+            self.folder_tree.move(child_iid, iid, index)
+
+    def _forget_refresh(self, event) -> None:
+        if event.widget is self.root:
+            self.root.unbind_all("<F5>")
+
+    def _refresh_lists(self, _event=None):
+        """Reread the open folder tree and the CR3 files in the current folder."""
+        self._filling = True
+        try:
+            self._refresh_drives()
+            self._refresh_populated("")
+        finally:
+            self._filling = False
+        self._fill_files(self.folder)
+        return "break"
+
+    def _refresh_drives(self) -> None:
+        present = set()
+        for letter in string.ascii_uppercase:
+            drive = Path(f"{letter}:/")
+            if not drive.exists():
+                continue
+            present.add(self._folder_iid(drive))
+            self._add_folder_node("", drive)
+        for iid in list(self.folder_tree.get_children("")):
+            if iid not in present:
+                self.folder_tree.delete(iid)
+
+    def _refresh_populated(self, parent: str) -> None:
+        for iid in list(self.folder_tree.get_children(parent)):
+            if not self.folder_tree.exists(iid) or iid.startswith("dummy:"):
+                continue
+            if not self.folder_tree.exists(f"dummy:{iid}"):
+                self._reload_children(Path(iid))
+            if self.folder_tree.exists(iid):
+                self._refresh_populated(iid)
+
+    def _reveal_folder(self, folder: Path) -> None:
+        chain: list[Path] = []
+        node = folder.resolve()
+        while True:
+            chain.append(node)
+            if node.parent == node:
+                break
+            node = node.parent
+        parent = ""
+        for path in reversed(chain):
+            iid = self._add_folder_node(parent, path)
+            if path != chain[0]:
+                self._populate_children(path)
+                self.folder_tree.item(iid, open=True)
+            parent = iid
+        current = self._folder_iid(folder)
+        self.folder_tree.selection_set(current)
+        self.folder_tree.focus(current)
+        self.folder_tree.see(current)
+
+    def _open_folder_node(self, _event=None) -> None:
+        iid = self.folder_tree.focus()
+        if not iid or iid.startswith("dummy:"):
+            return
+        self._populate_children(Path(iid))
+
+    def _choose_folder(self, _event=None) -> None:
+        if self._filling:
+            return
+        selected = self.folder_tree.selection()
+        if not selected or selected[0].startswith("dummy:"):
+            return
+        folder = Path(selected[0]).resolve()
+        if folder == self.folder:
+            return
+        self._fill_files(folder)
+
     def _fill_files(self, folder: Path) -> None:
         folder = folder.resolve()
         self.folder = folder
-        self.path_label.config(text=str(folder))
         self._filling = True
+        self._reveal_folder(folder)
         self.file_list.delete(0, tk.END)
         self._file_entries = []
-        parent = folder.parent
-        if parent != folder:
-            self.file_list.insert(tk.END, "..")
-            self._file_entries.append(parent)
         try:
             children = list(folder.iterdir())
         except OSError as exc:
             messagebox.showerror("CR3", str(exc), parent=self.root)
             children = []
-        folders = sorted((item for item in children if item.is_dir()), key=lambda item: item.name.lower())
         pictures = sorted(
             (item for item in children if item.is_file() and item.suffix.lower() == ".cr3"),
             key=lambda item: item.name.lower(),
         )
-        for item in folders:
-            self.file_list.insert(tk.END, item.name)
-            self._file_entries.append(item)
         for item in pictures:
             self.file_list.insert(tk.END, item.name)
             self._file_entries.append(item)
@@ -567,9 +830,6 @@ class _Viewer:
         if not chosen:
             return
         entry = self._file_entries[chosen[0]]
-        if entry.is_dir():
-            self._fill_files(entry)
-            return
         if self.path is not None and entry.resolve() == self.path.resolve():
             return
         self._load_path(entry)
@@ -586,6 +846,8 @@ class _Viewer:
 
     def _select(self, index: int) -> None:
         self.index = index
+        if not self._has_rgb_picture():
+            self._close_histogram()
         self.selection = None
         self._region_text = None
         self.fitted = True
@@ -618,10 +880,14 @@ class _Viewer:
             self.path = file_path
             self.frame = frame
             self.contents = contents
-            self.views = image_views(contents)
+            self.dual = has_dual_raw(file_path)
+            self.views = image_views(contents, self.dual)
             self.camera_linear = None
+            self.dual_frame = None
+            self.dual_linear = None
             self.cam_to_xyz = None
             self._demo_cache = {}
+            self._dual_demo_cache = {}
             self._jpegs = {}
             self._base_mask = None
             self.clip_mask = None
@@ -632,13 +898,17 @@ class _Viewer:
             self._region_text = None
             self.turns = 0
             self.index = _matching_index(self.views, previous, self.index) if previous is not None else 0
-            self.root.title(self.path.name)
-            if self.path.parent != self.folder:
+            if self.prefer_dual and previous is not None and previous.key == "raw":
+                for index, view in enumerate(self.views):
+                    if view.key == "raw-dual":
+                        self.index = index
+                        break
+            self.root.title(self._window_title())
+            if self.path.resolve().parent != self.folder:
                 self._fill_files(self.path.parent)
             else:
                 self._mark_current()
-            kept = self.notebook.tab(self.notebook.select(), "text") if self.notebook.select() else None
-            self._rebuild_tabs(kept)
+            self._rebuild_tabs(self.views[self.index].label)
             self._refresh_info()
             self.fitted = True
             self._show_current()
@@ -657,32 +927,39 @@ class _Viewer:
 
     def _request_picture(self) -> None:
         view = self.views[self.index]
-        frame = self.frame
         path = self.path
         gamma = self.gamma_var.get()
         space = self.space_var.get()
         method = self.demo_var.get()
-        cached = self.camera_linear if method == "2×2" else self._demo_cache.get(method)
+        shot = self._active_shot(view.key)
+        frame = self.dual_frame if shot else self.frame
+        bayer = self._is_bayer(view.key)
         need_meta = self._metadata_rows is None and path is not None
 
         def work(cancel):
-            if view.key == "raw":
-                image, sensor = raw_collage(frame, gamma)
+            picture = frame
+            if shot and picture is None:
+                picture = load_cr3(path, shot)
+                if cancel.is_set() or picture is None:
+                    return None
+            if bayer:
+                image, sensor, marks = raw_collage(picture, gamma)
                 if cancel.is_set():
                     return None
-                built = ("raw", image, sensor, None, None, None)
+                built = ("raw", image, sensor, None, None, marks)
             else:
-                linear = cached
+                store = self._dual_demo_cache if shot else self._demo_cache
+                linear = (self.dual_linear if shot else self.camera_linear) if method == "2×2" else store.get(method)
                 if linear is None:
                     if method == "2×2":
-                        linear = camera_linear(frame)
+                        linear = camera_linear(picture)
                     elif method == "Nærmeste nabo":
-                        linear = nearest_linear(frame)
+                        linear = nearest_linear(picture)
                     else:
-                        linear = demosaic_linear(path, method)
+                        linear = demosaic_linear(path, method, shot)
                 if cancel.is_set() or linear is None:
                     return None
-                matrix = camera_to_xyz_matrix(frame.rgb_xyz_matrix)
+                matrix = camera_to_xyz_matrix(picture.rgb_xyz_matrix)
                 colored = linear_colorspace(linear, matrix, space)
                 if cancel.is_set():
                     return None
@@ -696,14 +973,21 @@ class _Viewer:
                     meta = ((), str(exc))
                 if cancel.is_set():
                     return None
-            return (*built, meta)
+            return (*built, picture if shot else None, meta)
 
         def done(result) -> None:
             if not self.views or self.views[self.index].key != view.key:
                 return
-            kind, image, sensor, linear, matrix, mask, meta = result
+            kind, image, sensor, linear, matrix, mask, loaded, meta = result
+            if loaded is not None:
+                self.dual_frame = loaded
             if kind == "camera":
-                if method == "2×2":
+                if shot:
+                    if method == "2×2":
+                        self.dual_linear = linear
+                    else:
+                        self._dual_demo_cache[method] = linear
+                elif method == "2×2":
                     self.camera_linear = linear
                 else:
                     self._demo_cache[method] = linear
@@ -720,30 +1004,42 @@ class _Viewer:
         self._begin_job(work, done)
 
     def _apply_turn(self) -> None:
-        turn = rotate_tiles if self.views and self.views[self.index].key == "raw" else clockwise
+        turn = rotate_tiles if self._is_bayer() else clockwise
         self.display = turn(self._base_display, self.turns)
         self.sensor = turn(self._base_sensor, self.turns)
-        self.clip_mask = clockwise(self._base_mask, self.turns)
+        self.clip_mask = turn(self._base_mask, self.turns)
 
     def _linear(self):
         method = self.demo_var.get()
+        shot = self._active_shot()
+        frame = self.dual_frame if shot else self.frame
+        if frame is None:
+            return None
         if method == "2×2":
+            if shot:
+                if self.dual_linear is None:
+                    self.dual_linear = camera_linear(frame)
+                return self.dual_linear
             if self.camera_linear is None:
-                self.camera_linear = camera_linear(self.frame)
+                self.camera_linear = camera_linear(frame)
             return self.camera_linear
-        cached = self._demo_cache.get(method)
+        store = self._dual_demo_cache if shot else self._demo_cache
+        cached = store.get(method)
         if cached is None:
             if method == "Nærmeste nabo":
-                cached = nearest_linear(self.frame)
+                cached = nearest_linear(frame)
             else:
-                cached = demosaic_linear(self.path, method)
-            self._demo_cache[method] = cached
+                cached = demosaic_linear(self.path, method, shot)
+            store[method] = cached
         return cached
 
     def _shown_linear(self):
-        if self.frame is None:
+        if self._active_frame() is None:
             return None
-        return clockwise(self._linear(), self.turns)
+        image = self._linear()
+        if image is None:
+            return None
+        return clockwise(image, self.turns)
 
     def _rotate(self) -> None:
         if not self._viewing_image():
@@ -768,7 +1064,7 @@ class _Viewer:
         return cached
 
     def _toggle_gamma(self) -> None:
-        if not self.views or self.views[self.index].key != "raw":
+        if not self._is_bayer():
             return
         self._region_text = None
         self._request_picture()
@@ -777,13 +1073,13 @@ class _Viewer:
         self._render()
 
     def _change_color(self) -> None:
-        if not self.views or self.views[self.index].key != "camera":
+        if not self._is_camera():
             return
         self._region_text = None
         self._request_picture()
 
     def _change_demo(self) -> None:
-        if not self.views or self.views[self.index].key != "camera":
+        if not self._is_camera():
             return
         self.selection = None
         self._region_text = None
@@ -797,19 +1093,20 @@ class _Viewer:
         key = self.views[self.index].key if viewing else ""
         for widget in (self.gamma_button, self.space_combo, self.demo_combo, self.clip_button):
             widget.pack_forget()
-        if key == "raw":
+        if key in {"raw", "raw-dual"}:
             self.gamma_button.pack(side=tk.LEFT, padx=2)
+            self.clip_button.pack(side=tk.LEFT, padx=2)
             self.sensor_line.grid(row=0, column=1, sticky="ew")
         else:
             self.sensor_line.delete("all")
             self.sensor_line.grid_remove()
-        if key == "camera":
+        if key in {"camera", "camera-dual"}:
             self.space_combo.pack(side=tk.LEFT, padx=2)
             self.demo_combo.pack(side=tk.LEFT, padx=2)
             self.clip_button.pack(side=tk.LEFT, padx=2)
         state = "readonly" if viewing else "disabled"
         self.zoom_combo.configure(state=state)
-        self.rotate_button.configure(state=tk.NORMAL if viewing else tk.DISABLED)
+        self._place_rotate_icon()
         if self.display is not None:
             height, width = self.display.shape[:2]
             self.resolution.config(text=f"{width} x {height}")
@@ -873,6 +1170,9 @@ class _Viewer:
         self._shift_down = down
 
     def _press(self, event) -> None:
+        if "rotate" in self.canvas.gettags("current"):
+            self._rotate()
+            return
         self._drag = {
             "x": event.x,
             "y": event.y,
@@ -951,12 +1251,11 @@ class _Viewer:
         if (
             value is None
             or black is None
-            or self.frame is None
-            or not self.views
-            or self.views[self.index].key != "raw"
+            or self._active_frame() is None
+            or not self._is_bayer()
         ):
             return
-        white = int(self.frame.white_level)
+        white = int(self._active_frame().white_level)
         width = canvas.winfo_width()
         if width <= 1:
             width = 280
@@ -972,7 +1271,12 @@ class _Viewer:
         right = max(white_left - gap, left + 8)
         canvas.create_line(left, y, right, y, fill="#9a9a9a", width=2)
         mark = left + sensor_fraction(value, black, white) * (right - left)
-        canvas.create_line(mark, y - 6, mark, y + 6, fill="#ffdd33", width=2)
+        if value <= black:
+            canvas.create_polygon(left, y, left + 8, y - 5, left + 8, y + 5, fill="#ffdd33")
+        elif value >= white:
+            canvas.create_polygon(right, y, right - 8, y - 5, right - 8, y + 5, fill="#ffdd33")
+        else:
+            canvas.create_line(mark, y - 6, mark, y + 6, fill="#ffdd33", width=2)
 
     def _show_readout(self) -> None:
         if self.selection is None:
@@ -984,14 +1288,31 @@ class _Viewer:
     def _pixel_text(self, x: float, y: float) -> tuple[str, str]:
         ix = int(np.floor(x))
         iy = int(np.floor(y))
+        if self.display is None:
+            # region agent log
+            if not getattr(self, "_logged_empty_hover", False):
+                self._logged_empty_hover = True
+                _agent_log(
+                    "A",
+                    "show.py:_pixel_text",
+                    "hover without a picture",
+                    {"frameIsNone": self.frame is None, "pathIsNone": self.path is None},
+                )
+            # endregion
+            return "", "", None, None
         height, width = self.display.shape[:2]
         if ix < 0 or iy < 0 or ix >= width or iy >= height:
             return "", "", None, None
         kind = self.views[self.index].key
-        if kind == "camera":
+        if self._is_camera(kind):
             shown = self._shown_linear()
             matrix = self.cam_to_xyz
-            if matrix is None or np.ndim(matrix) < 2 or shown.shape[:2] != self.display.shape[:2]:
+            if (
+                matrix is None
+                or shown is None
+                or np.ndim(matrix) < 2
+                or shown.shape[:2] != self.display.shape[:2]
+            ):
                 return "", "", None, None
             rgb = linear_colorspace(
                 shown[iy, ix].astype(np.float64),
@@ -1000,27 +1321,38 @@ class _Viewer:
             )
             place, colors = format_readout("camera", (ix, iy), rgb, space=self.space_var.get())
             return place, colors, None, None
-        if kind == "raw":
-            if self.sensor is None or tuple(self.sensor.shape[:2]) != (height, width):
+        if self._is_bayer(kind):
+            frame = self._active_frame()
+            if frame is None or self.sensor is None or tuple(self.sensor.shape[:2]) != (height, width):
                 return "", "", None, None
             place, colors = format_readout("raw", (ix, iy), self.display[iy, ix])
             return place, colors, float(self.sensor[iy, ix]), plane_black(
-                self.frame, _quadrant(ix, iy, height, width)
+                frame, _quadrant(ix, iy, height, width)
             )
         place, colors = format_readout("jpeg", (ix, iy), self.display[iy, ix])
         return place, colors, None, None
 
     def _region_readout(self) -> tuple[str, str]:
+        if self.display is None:
+            # region agent log
+            _agent_log(
+                "B",
+                "show.py:_region_readout",
+                "selection without a picture",
+                {"frameIsNone": self.frame is None, "pathIsNone": self.path is None},
+            )
+            # endregion
+            return "", "", None, None
         height, width = self.display.shape[:2]
         bounds = pixel_bounds(self.selection, height, width)
         if bounds is None:
             return "", "", None, None
         x0, y0, x1, y1 = bounds
         kind = self.views[self.index].key
-        if kind == "camera":
-            if self.cam_to_xyz is None or np.ndim(self.cam_to_xyz) < 2:
-                return "", "", None, None
+        if self._is_camera(kind):
             shown = self._shown_linear()
+            if self.cam_to_xyz is None or shown is None or np.ndim(self.cam_to_xyz) < 2:
+                return "", "", None, None
             linear = linear_colorspace(
                 shown[y0:y1, x0:x1],
                 self.cam_to_xyz,
@@ -1031,27 +1363,35 @@ class _Viewer:
             return place, colors, None, None
         rgb = self.display[y0:y1, x0:x1].reshape(-1, 3).mean(axis=0)
         place, colors = format_readout(kind, bounds, rgb)
-        if kind != "raw" or self.sensor is None or tuple(self.sensor.shape[:2]) != (height, width):
+        frame = self._active_frame()
+        if not self._is_bayer(kind) or frame is None or self.sensor is None or tuple(self.sensor.shape[:2]) != (height, width):
             return place, colors, None, None
         return (
             place,
             colors,
             float(self.sensor[y0:y1, x0:x1].mean()),
-            plane_black(self.frame, _quadrant((x0 + x1) // 2, (y0 + y1) // 2, height, width)),
+            plane_black(frame, _quadrant((x0 + x1) // 2, (y0 + y1) // 2, height, width)),
         )
+
+    def _place_rotate_icon(self) -> None:
+        self.canvas.delete("rotate")
+        image = self.rotate_icon if self._viewing_image() else self.rotate_icon_dim
+        width, height = self._canvas_size()
+        self.canvas.create_image(width - 12, height - 12, image=image, anchor="se", tags="rotate")
 
     def _render(self) -> None:
         if self.display is None:
+            self._place_rotate_icon()
             return
         width, height = self._canvas_size()
         self.photo = ImageTk.PhotoImage(Image.fromarray(self._viewport(width, height)), master=self.root)
         self.canvas.delete("all")
         self.canvas.create_image(0, 0, image=self.photo, anchor=tk.NW)
-        if self.selection is None:
-            return
-        x0, y0 = self._to_canvas(self.selection[0], self.selection[1])
-        x1, y1 = self._to_canvas(self.selection[2], self.selection[3])
-        self.canvas.create_rectangle(x0, y0, x1, y1, outline="#ffdd33", width=2)
+        if self.selection is not None:
+            x0, y0 = self._to_canvas(self.selection[0], self.selection[1])
+            x1, y1 = self._to_canvas(self.selection[2], self.selection[3])
+            self.canvas.create_rectangle(x0, y0, x1, y1, outline="#ffdd33", width=2)
+        self._place_rotate_icon()
 
     def _viewport(self, width: int, height: int) -> np.ndarray:
         canvas = np.full((height, width, 3), 32, dtype=np.uint8)
@@ -1066,13 +1406,16 @@ class _Viewer:
         if left >= right or top >= bottom:
             return canvas
         crop = np.array(self.display[top:bottom, left:right], copy=True)
-        if (
-            self.clip_var.get()
-            and self.clip_mask is not None
-            and self.views
-            and self.views[self.index].key == "camera"
-        ):
-            crop[self.clip_mask[top:bottom, left:right]] = (255, 0, 0)
+        if self.clip_var.get() and self.clip_mask is not None and self.views:
+            key = self.views[self.index].key
+            view = self.clip_mask[top:bottom, left:right]
+            if key in {"camera", "camera-dual"}:
+                crop[view] = (255, 0, 0)
+            elif key in {"raw", "raw-dual"}:
+                crop[view == 1] = (88, 0, 128)
+                crop[view == 2] = (176, 0, 255)
+                crop[view == 3] = (128, 111, 26)
+                crop[view == 4] = (255, 221, 51)
         out_w = max(1, int(round((min(x1, image_width) - max(x0, 0)) * self.scale)))
         out_h = max(1, int(round((min(y1, image_height) - max(y0, 0)) * self.scale)))
         out_w = min(out_w, width)
@@ -1095,13 +1438,13 @@ class _Viewer:
         return self._charts
 
     def _request_histogram(self) -> None:
-        if self.frame is None or not self.views or self.views[self.index].key != "camera":
+        if self.frame is None or not self._has_rgb_picture() or self.display is None:
             self._charts = ()
             self._draw_mini()
-            if self.histogram_window is not None:
-                self.histogram_window.refresh()
+            self._close_histogram()
             return
-        image = self._shown_linear()
+        kind = self.views[self.index].key
+        image = self._shown_linear() if self._is_camera(kind) else self.display
         if image is None:
             return
         space = self.space_var.get()
@@ -1119,12 +1462,16 @@ class _Viewer:
                     sample = sample[y0:y1, x0:x1]
             if cancel.is_set():
                 return None
+            if kind == "jpeg":
+                return camera_histograms(np.asarray(sample))
             colored = linear_colorspace(sample, matrix, space)
             if cancel.is_set():
                 return None
             return camera_histograms(display_codes(colored, space))
 
         def done(charts) -> None:
+            if not self.views or self.views[self.index].key != kind:
+                return
             self._charts = charts
             self._draw_mini()
             if self.histogram_window is not None:
@@ -1141,7 +1488,16 @@ class _Viewer:
             return "Hele billedet"
         return format_position(bounds)
 
+    def _has_rgb_picture(self) -> bool:
+        return bool(self._viewing_image() and (self._is_camera() or self._view_key() == "jpeg"))
+
+    def _close_histogram(self) -> None:
+        if self.histogram_window is not None:
+            self.histogram_window.close()
+
     def _open_histogram(self) -> None:
+        if not self._has_rgb_picture():
+            return
         if self.histogram_window is not None:
             self.histogram_window.top.lift()
             self.histogram_window.refresh()
@@ -1153,11 +1509,12 @@ class _Viewer:
 
     def _draw_mini(self) -> None:
         self.mini.delete("all")
-        if not self._viewing_image() or self.views[self.index].key != "camera":
-            return
-        charts = self.current_histograms()
-        if charts:
-            _draw_bars(self.mini, charts[0][1], _bar_color(charts[0][0]))
+        charts = ()
+        if self._has_rgb_picture():
+            charts = self.current_histograms()
+        counts = charts[0][1] if charts else np.zeros(256, dtype=np.int64)
+        color = _bar_color(charts[0][0]) if charts else _bar_color("Alle")
+        _draw_bars(self.mini, counts, color)
 
     def _refresh_info(self) -> None:
         if self.frame is None or self.path is None:
@@ -1204,8 +1561,7 @@ class _HistogramWindow:
         charts = self.viewer.current_histograms()
         self.status.config(text=self.viewer.selection_label())
         if not charts:
-            ttk.Label(self.body, text="Histogram findes kun for RAW.").pack(padx=8, pady=8)
-            return
+            charts = tuple((name, np.zeros(256, dtype=np.int64)) for name in ("Alle", "Rød", "Grøn", "Blå"))
         for title, counts in charts:
             ttk.Label(self.body, text=title, anchor="w").pack(fill=tk.X, padx=8)
             canvas = tk.Canvas(self.body, width=520, height=110, bg=_BG, highlightthickness=0)

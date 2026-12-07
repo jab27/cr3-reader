@@ -89,7 +89,6 @@ DEMOSAIC = (
     "Nærmeste nabo",
     "LINEAR",
     "AHD",
-    "AMAZE",
     "DCB",
     "PPG",
     "VNG",
@@ -119,12 +118,18 @@ def nearest_linear(frame: RawFrame) -> np.ndarray:
     return rgb
 
 
-def demosaic_linear(path: Path, method: str) -> np.ndarray:
-    """Full-size camera RGB from rawpy, linear and still in camera color."""
+def demosaic_linear(path: Path, method: str, shot: int = 0) -> np.ndarray:
+    """Full-size camera RGB from rawpy, linear and still in camera color.
+
+    ``shot`` matches :func:`cr3read.load.load_cr3`: 0 is the main image and
+    1 is the dual pixel image.
+    """
     import rawpy
 
+    from cr3read.load import open_raw
+
     algorithm = getattr(rawpy.DemosaicAlgorithm, method)
-    with rawpy.imread(str(path)) as raw:
+    with open_raw(path, shot) as raw:
         rgb = raw.postprocess(
             demosaic_algorithm=algorithm,
             gamma=(1, 1),
@@ -256,13 +261,19 @@ def plane_black(frame: RawFrame, tile: int) -> int:
     return blacks[tile]
 
 
-def raw_collage(frame: RawFrame, gamma: bool) -> tuple[np.ndarray, np.ndarray]:
-    """Four tinted planes in a 2×2 grid, plus the sensor sample under each pixel."""
+def raw_collage(frame: RawFrame, gamma: bool) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Four tinted planes in a 2×2 grid, the sensor sample, and clip marks.
+
+    Clip marks use the same grid. ``1`` and ``2`` are low and high black clip,
+    ``3`` and ``4`` are low and high white clip. Strength is high only when
+    every plane at that position is clipped.
+    """
     planes = color_planes(frame)
     height = min(plane.pixels.shape[0] for plane in planes)
     width = min(plane.pixels.shape[1] for plane in planes)
     rgb = np.zeros((height * 2, width * 2, 3), dtype=np.uint8)
     sensor = np.zeros((height * 2, width * 2), dtype=np.uint16)
+    kinds = np.zeros((4, height, width), dtype=np.uint8)
     used: set[int] = set()
     for index, plane in enumerate(planes):
         black, _balance = _plane_levels(frame, plane.name, used)
@@ -277,7 +288,24 @@ def raw_collage(frame: RawFrame, gamma: bool) -> tuple[np.ndarray, np.ndarray]:
         rgb[origin_y : origin_y + height, origin_x : origin_x + width, _TINT[plane.name]] = (
             gray * 255
         ).astype(np.uint8)
-    return rgb, sensor
+        kind = np.zeros(sample.shape, dtype=np.uint8)
+        kind[sample <= black] = 1
+        kind[sample >= frame.white_level] = 2
+        kinds[index] = kind
+    high = np.all(kinds > 0, axis=0)
+    marks = np.zeros((height * 2, width * 2), dtype=np.uint8)
+    for index in range(4):
+        origin_y = (index // 2) * height
+        origin_x = (index % 2) * width
+        tile = np.zeros((height, width), dtype=np.uint8)
+        black = kinds[index] == 1
+        white = kinds[index] == 2
+        tile[black & ~high] = 1
+        tile[black & high] = 2
+        tile[white & ~high] = 3
+        tile[white & high] = 4
+        marks[origin_y : origin_y + height, origin_x : origin_x + width] = tile
+    return rgb, sensor, marks
 
 
 def raw_histograms(

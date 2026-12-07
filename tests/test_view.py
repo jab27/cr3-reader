@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import tempfile
 import threading
 import time
 import tkinter as tk
@@ -31,7 +32,7 @@ from cr3read.color import (
     raw_collage,
     raw_histograms,
 )
-from cr3read.container import format_contents, read_contents
+from cr3read.container import format_contents, has_dual_raw, read_contents
 from cr3read.info import format_frame, read_metadata
 from cr3read.load import RawFrame, load_cr3
 from cr3read.show import _Viewer, clockwise, rotate_tiles
@@ -66,6 +67,28 @@ class ViewListTests(unittest.TestCase):
         )
         self.assertNotIn("uuid", views[2].label)
         self.assertNotIn("mdat", views[4].label)
+        dual = image_views((), dual=True)
+        self.assertEqual(
+            [view.label for view in dual],
+            ["Bayer-Data", "RAW", "Bayer-Dual", "RAW-Dual"],
+        )
+
+    def test_track_five_marks_a_dual_file(self) -> None:
+        def box(name: bytes, payload: bytes) -> bytes:
+            return (8 + len(payload)).to_bytes(4, "big") + name + payload
+
+        def ccdt(track: int) -> bytes:
+            payload = (0).to_bytes(8, "big") + (0).to_bytes(4, "big") + track.to_bytes(4, "big")
+            return box(b"CCDT", payload)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            dual = folder / "dual.CR3"
+            plain = folder / "plain.CR3"
+            dual.write_bytes(box(b"ftyp", b"crx ") + box(b"moov", ccdt(5)))
+            plain.write_bytes(box(b"ftyp", b"crx ") + box(b"moov", ccdt(3)))
+            self.assertTrue(has_dual_raw(dual))
+            self.assertFalse(has_dual_raw(plain))
 
 
 class ClipTests(unittest.TestCase):
@@ -151,7 +174,7 @@ class ReadoutTests(unittest.TestCase):
 
     def test_raw_pixel_and_region_average(self) -> None:
         frame = _frame(np.arange(16, dtype=np.uint16).reshape(4, 4), white=15)
-        rgb, sensor = raw_collage(frame, gamma=False)
+        rgb, sensor, _marks = raw_collage(frame, gamma=False)
         self.assertEqual(tuple(int(channel) for channel in rgb[0, 2]), (0, 17, 0))
         self.assertEqual(int(sensor[0, 2]), 1)
         self.assertEqual(
@@ -167,7 +190,7 @@ class ReadoutTests(unittest.TestCase):
         self.assertEqual(sensor_fraction(-3, 0, 15), 0.0)
         self.assertEqual(sensor_fraction(40, 0, 15), 1.0)
         self.assertEqual(plane_black(frame, 0), 0)
-        toned, same_sensor = raw_collage(frame, gamma=True)
+        toned, same_sensor, _same_marks = raw_collage(frame, gamma=True)
         self.assertFalse(np.array_equal(toned[0, 2], rgb[0, 2]))
         self.assertEqual(int(same_sensor[0, 2]), int(sensor[0, 2]))
 
@@ -232,7 +255,7 @@ class SizeTests(unittest.TestCase):
         viewer = _Viewer(root, IMAGES / "_38A5551.CR3", frame, (), None, None)
         viewer.wait_idle(root)
         self.assertNotIn("1:1", viewer.zoom_combo.cget("values"))
-        shown = Path(viewer.path_label.cget("text"))
+        shown = Path(viewer.folder_tree.selection()[0])
         self.assertTrue(shown.is_absolute())
         self.assertEqual(shown, (IMAGES / "_38A5551.CR3").parent.resolve())
         viewer.notebook.select(1)
@@ -252,9 +275,15 @@ class WindowTests(unittest.TestCase):
         viewer = _Viewer(root, path, load_cr3(path), read_contents(path), None, None)
         viewer.wait_idle(root)
         self.assertTrue(viewer.gamma_button.winfo_ismapped())
-        self.assertEqual(str(viewer.rotate_button.cget("state")), "normal")
+        self.assertTrue(viewer.canvas.find_withtag("rotate"))
+        self.assertFalse(hasattr(viewer, "rotate_button"))
+        viewer._open_histogram()
+        self.assertIsNone(viewer.histogram_window)
         self.assertFalse(viewer.space_combo.winfo_ismapped())
-        self.assertEqual(viewer.mini.find_all(), ())
+        self.assertTrue(viewer.mini.find_all())
+        self.assertEqual(viewer.mini.cget("bg"), "#252525")
+        self.assertEqual(str(viewer.expand_hist.cget("relief")), "flat")
+        self.assertEqual(viewer.expand_hist.cget("bg"), "#252525")
         before = viewer.display
         tile_h, tile_w = before.shape[0] // 2, before.shape[1] // 2
         viewer._rotate()
@@ -274,6 +303,14 @@ class WindowTests(unittest.TestCase):
         ]
         self.assertEqual(set(texts), {"Sensor:", str(black), str(viewer.frame.white_level)})
         self.assertNotIn("sensor", colors)
+
+        def mark_types(value: float) -> set[str]:
+            viewer._set_readout("0, 0", "R 0", sensor=value, black=512)
+            return {viewer.sensor_line.type(item) for item in viewer.sensor_line.find_all()}
+
+        self.assertIn("polygon", mark_types(0))
+        self.assertIn("polygon", mark_types(viewer.frame.white_level))
+        self.assertNotIn("polygon", mark_types(1000))
         viewer.notebook.select(1)
         viewer.wait_idle(root)
         self.assertEqual(viewer.views[viewer.index].key, "camera")
@@ -283,21 +320,69 @@ class WindowTests(unittest.TestCase):
         self.assertTrue(viewer.demo_combo.winfo_ismapped())
         self.assertFalse(viewer.gamma_button.winfo_ismapped())
         self.assertTrue(viewer.mini.find_all())
+        viewer._open_histogram()
+        self.assertIsNotNone(viewer.histogram_window)
+        viewer.histogram_window.close()
+        viewer.mini.event_generate("<Button-1>")
+        root.update()
+        self.assertIsNotNone(viewer.histogram_window)
+        jpeg = next(index for index, view in enumerate(viewer.views) if view.key == "jpeg")
+        viewer.notebook.select(jpeg)
+        viewer.wait_idle(root)
+        self.assertIsNotNone(viewer.histogram_window)
+        self.assertTrue(viewer.current_histograms())
+        viewer.notebook.select(0)
+        viewer.wait_idle(root)
+        self.assertIsNone(viewer.histogram_window)
         names = [viewer.notebook.tab(tab, "text") for tab in viewer.notebook.tabs()]
         viewer.notebook.select(names.index("Råbillede"))
         root.update()
         self.assertEqual(viewer.notebook.tab(viewer.notebook.select(), "text"), "Råbillede")
-        self.assertEqual(str(viewer.rotate_button.cget("state")), "disabled")
         self.assertEqual(str(viewer.zoom_combo.cget("state")), "disabled")
+        self.assertIs(viewer.zoom_combo.master, viewer.place_label.master)
+        self.assertEqual(int(viewer.zoom_combo.grid_info()["column"]), 2)
+        self.assertIn("e", str(viewer.zoom_combo.grid_info()["sticky"]))
         root.destroy()
 
     def test_folder_path_is_absolute(self) -> None:
         root = tk.Tk()
         viewer = _Viewer(root, None, None, (), None, None)
         viewer._fill_files(Path("."))
-        shown = Path(viewer.path_label.cget("text"))
+        shown = Path(viewer.folder_tree.selection()[0])
         self.assertTrue(shown.is_absolute())
         self.assertEqual(shown, Path.cwd().resolve())
+        names = viewer.file_list.get(0, tk.END)
+        self.assertNotIn("..", names)
+        for name in names:
+            self.assertTrue((shown / name).is_file())
+        root.destroy()
+
+    def test_f5_refreshes_files_and_folders(self) -> None:
+        root = tk.Tk()
+        viewer = _Viewer(root, None, None, (), None, None)
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            viewer._fill_files(folder)
+            viewer._populate_children(folder)
+            self.assertEqual(viewer.folder_tree.get_children(viewer._folder_iid(folder)), ())
+            extra = folder / "ny-mappe"
+            extra.mkdir()
+            (folder / "billede.CR3").write_bytes(b"")
+            (folder / "note.txt").write_bytes(b"")
+            self.assertTrue(viewer.folder_tree.bind("<F5>"))
+            self.assertTrue(viewer.file_list.bind("<F5>"))
+            self.assertIn("_refresh_lists", viewer.root.bind_all("<F5>"))
+            viewer._refresh_lists()
+            self.assertEqual(viewer.file_list.get(0, tk.END), ("billede.CR3",))
+            self.assertIn(
+                viewer._folder_iid(extra),
+                viewer.folder_tree.get_children(viewer._folder_iid(folder)),
+            )
+            extra.rmdir()
+            (folder / "billede.CR3").unlink()
+            viewer._refresh_lists()
+            self.assertEqual(viewer.file_list.get(0, tk.END), ())
+            self.assertEqual(viewer.folder_tree.get_children(viewer._folder_iid(folder)), ())
         root.destroy()
 
     def test_spinner_sits_on_the_canvas(self) -> None:
@@ -362,6 +447,41 @@ class OverlayTests(unittest.TestCase):
         viewer.offset = (0, 0)
         plain = viewer._viewport(1, 1)
         np.testing.assert_array_equal(plain, viewer._base_display)
+        root.destroy()
+
+    def test_bayer_clip_is_weak_for_a_partial_cell_and_strong_when_all_four_clip(self) -> None:
+        mosaic = np.array(
+            [
+                [0, 8],
+                [8, 8],
+                [0, 0],
+                [0, 0],
+                [16, 0],
+                [0, 16],
+            ],
+            dtype=np.uint16,
+        )
+        frame = _frame(mosaic, white=16)
+        _rgb, _sensor, plain = raw_collage(frame, gamma=False)
+        _toned, _sensor, toned = raw_collage(frame, gamma=True)
+        np.testing.assert_array_equal(plain, toned)
+        root = tk.Tk()
+        viewer = _Viewer(root, IMAGES / "_38A5551.CR3", frame, (), None, None)
+        viewer.wait_idle(root)
+        self.assertTrue(viewer.clip_button.winfo_ismapped())
+        stored = viewer._base_display.copy()
+        viewer.scale = 1
+        viewer.offset = (0.0, 0.0)
+        viewer.clip_var.set(True)
+        viewer._toggle_clip()
+        shown = viewer._viewport(2, 6)
+        self.assertEqual(tuple(shown[0, 0]), (88, 0, 128))
+        np.testing.assert_array_equal(shown[0, 1], stored[0, 1])
+        self.assertEqual(tuple(shown[1, 0]), (176, 0, 255))
+        self.assertEqual(tuple(shown[1, 1]), (176, 0, 255))
+        self.assertEqual(tuple(shown[2, 0]), (255, 221, 51))
+        self.assertEqual(tuple(shown[2, 1]), (176, 0, 255))
+        np.testing.assert_array_equal(viewer._base_display, stored)
         root.destroy()
 
     def test_a_cancelled_job_does_not_replace_the_picture(self) -> None:

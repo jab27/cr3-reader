@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import io
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 import numpy as np
+import rawpy
 
 from cr3read.__main__ import main
 from cr3read.container import format_contents, read_contents
@@ -94,6 +95,12 @@ class LoadCr3Tests(unittest.TestCase):
         self.assertIn("hvidbalance: (1907.0, 1024.0, 1591.0, 1024.0)", text)
         self.assertIn("indhold:", text)
         self.assertIn("THMB", text)
+
+    def test_dual_shot_is_missing_on_a_normal_cr3(self) -> None:
+        with self.assertRaises(rawpy.LibRawRequestForNonexistentImageError):
+            load_cr3(IMAGES / "_38A5551.CR3", shot=1)
+        with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+            main([str(IMAGES / "_38A5551.CR3"), "--dual"])
 
 
 class ContentsTests(unittest.TestCase):

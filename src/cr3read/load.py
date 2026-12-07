@@ -67,17 +67,31 @@ def bayer_pattern(channel_order: str, raw_pattern: np.ndarray) -> str:
     return "".join(letters)
 
 
-def load_cr3(path: str | Path) -> RawFrame:
+def open_raw(path: str | Path, shot: int = 0) -> rawpy.RawPy:
+    """Open a CR3 file with LibRaw.
+
+    ``shot`` must be chosen before the file is opened. ``rawpy.imread`` sets
+    it afterwards, and by then LibRaw has already picked the main RAW track.
+    """
+    raw = rawpy.RawPy()
+    raw.set_unpack_params(shot_select=shot)
+    raw.open_file(str(path))
+    return raw
+
+
+def load_cr3(path: str | Path, shot: int = 0) -> RawFrame:
     """Open a CR3 file and copy its visible Bayer pixels.
 
-    The copy is independent of LibRaw, so it stays valid after this returns.
-    Files LibRaw cannot decode raise LibRaw's own error.
+    ``shot`` 0 is the main RAW image. ``shot`` 1 is CRX_DUAL, the extra
+    full-size RAW in a dual pixel file (container track 5). LibRaw raises
+    if that image is not in the file. The copy is independent of LibRaw,
+    so it stays valid after this returns.
     """
     file_path = Path(path)
     if not file_path.is_file():
         raise FileNotFoundError(file_path)
 
-    with rawpy.imread(str(file_path)) as raw:
+    with open_raw(file_path, shot) as raw:
         bayer = np.array(raw.raw_image_visible, copy=True)
         channel_order = raw.color_desc.decode("ascii")
         pattern = bayer_pattern(channel_order, np.asarray(raw.raw_pattern))
