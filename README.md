@@ -1,8 +1,8 @@
 # cr3read
 
-Lille Python-program der læser en Canon `.CR3`-fil og giver de synlige sensorpixels som et 16-bit Bayer-array, plus sortniveau, hvidniveau, mønster og kamerahvidbalance.
+Read a Canon `.CR3` file and look at the pictures inside it.
 
-Programmet pakker kun den komprimerede sensor ud. Det fremkalder ikke billedet og laver ikke et RGB-billede.
+The program unpacks the visible sensor pixels as a 16-bit Bayer array, together with the black level, white level, Bayer pattern, and camera white balance. A window can then show that sensor data, a color rendering, the embedded JPEGs, the file sections, and the metadata.
 
 ## Installation
 
@@ -11,40 +11,66 @@ py -3 -m venv .venv
 .venv\Scripts\python -m pip install -e .
 ```
 
-## Brug
+The Metadata tab reads tags with ExifTool. The program looks for it at `C:\Program Files\exif-tool\exiftool.exe`.
 
-Metadata for det synlige Bayer-felt, og en liste over filens øvrige sektioner:
+## Command line
 
-```powershell
-.venv\Scripts\python -m cr3read foto.CR3
-```
-
-Gem selve arrayet. Metadata skrives stadig på skærmen:
+Print the sensor facts and a list of the other sections in the file:
 
 ```powershell
-.venv\Scripts\python -m cr3read foto.CR3 --npy bayer.npy
+.venv\Scripts\python -m cr3read photo.CR3
 ```
 
-Fra Python:
+Save the Bayer array as well. The same report is still printed:
+
+```powershell
+.venv\Scripts\python -m cr3read photo.CR3 --npy bayer.npy
+```
+
+Open the window on that file:
+
+```powershell
+.venv\Scripts\python -m cr3read photo.CR3 --show
+```
+
+With no path, the window opens on the folder browser. Add `--dual` to start on Bayer A when the file has a CRX_DUAL track.
+
+## Window
+
+A file without dual pixel has Bayer and RAW, then the embedded JPEGs. A dual-pixel file has Bayer A+B, Bayer A, RAW A+B, and RAW A before the JPEGs. Contents, Sensor, Metadata, and Help follow the pictures.
+
+On Bayer, **Gamma 2.2** brightens the preview and **Show clip** marks pixels that sit on the black or white edge. Purple is black clip and yellow is white clip. On RAW, the color space and demosaic method can be changed. The wheel zooms around the pointer. Shift-drag marks an area, and the numbers at the bottom are that pixel or the average of the selection. Ctrl+0 fits the picture and Ctrl+1 is 100%. F5 reloads the folder list.
+
+## Screenshots
+
+Bayer A+B from a dual-pixel CR3, with gamma and clip turned on. Clipped samples are purple or yellow.
+
+![Bayer A+B with gamma and clip](docs/bayer-ab.png)
+
+Metadata from the same file. The table in the program is longer. This picture leaves out the owner name, serial numbers, and similar fields.
+
+![Metadata](docs/metadata.png)
+
+## Python
 
 ```python
 from cr3read import load_cr3
 
-frame = load_cr3("foto.CR3")
-frame.bayer            # uint16, form (højde, bredde)
-frame.pattern          # for eksempel "RGGB"
-frame.channel_order    # LibRaws kanalrækkefølge, for eksempel "RGBG"
-frame.black_level      # fire tal i channel_order
+frame = load_cr3("photo.CR3")
+frame.bayer            # uint16, shape (height, width)
+frame.pattern          # for example "RGGB"
+frame.channel_order    # LibRaw channel order, for example "RGBG"
+frame.black_level      # four numbers in channel_order
 frame.white_level
-frame.white_balance    # fire tal i channel_order
+frame.white_balance    # four numbers in channel_order
 ```
 
-`black_level` og `white_balance` følger `channel_order`, ikke det rumlige `pattern`.
+`black_level` and `white_balance` follow `channel_order`, not the spatial `pattern`.
 
-## Test
+## Tests
 
 ```powershell
 .venv\Scripts\python -m unittest discover -s tests
 ```
 
-Testene dækker mønster-afkodning, en manglende fil og CR3-filerne i `TestImages`. De billeder er lokale og kommer ikke med i git.
+The tests cover pattern decoding, a missing file, and the CR3 files in `TestImages`. Those pictures stay on this machine and are not part of the git history.
