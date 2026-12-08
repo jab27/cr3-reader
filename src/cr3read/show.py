@@ -35,7 +35,7 @@ from cr3read.color import (
     sensor_fraction,
 )
 from cr3read.container import ContentItem, format_contents, has_dual_raw, read_contents
-from cr3read.info import format_frame, read_metadata
+from cr3read.info import format_frame, metadata_cell, read_metadata
 from cr3read.load import RawFrame, load_cr3
 from cr3read.views import ImageView, image_views
 
@@ -46,7 +46,25 @@ _WHEEL = 1.1
 _BG = "#1e1e1e"
 _FG = "#e6e6e6"
 _PANEL = "#2a2a2a"
-_INFO_TABS = ("Filindhold", "Råbillede", "Metadata")
+_INFO_TABS = ("Contents", "Sensor", "Metadata", "Help")
+_REVISION = "8 December 2026"
+_HELP_TEXT = f"""Last change: {_REVISION}
+
+Shortcuts
+F5 — Reload the folder list and the open folders.
+Escape — Cancel a load, or clear a selection.
+Ctrl+0 — Fit the whole picture.
+Ctrl+1 — Zoom to 100%.
+
+Zoom
+The mouse wheel zooms in and out around the pointer.
+
+Selection
+Hold Shift and drag to select an area.
+
+RGB
+The numbers at the bottom are the color under the pointer. For a selection they are the average of that area.
+"""
 _ZOOM_CHOICES = ("10 %", "25 %", "50 %", "100 %", "Fit")
 _ZOOM_SCALE = {"10 %": 0.10, "25 %": 0.25, "50 %": 0.50, "100 %": 1.0}
 
@@ -209,8 +227,8 @@ def ask_cr3_path(parent: tk.Misc | None = None) -> str | None:
     try:
         chosen = filedialog.askopenfilename(
             parent=parent,
-            title="Åbn CR3",
-            filetypes=[("Canon CR3", "*.cr3"), ("Alle filer", "*.*")],
+            title="Open CR3",
+            filetypes=[("Canon CR3", "*.cr3"), ("All files", "*.*")],
         )
     finally:
         if owns_root:
@@ -273,6 +291,8 @@ class _Viewer:
         self.scale = 1.0
         self.offset = (0.0, 0.0)
         self.fitted = True
+        self._anchor = None
+        self._sensor_mark = (None, None)
         self.selection = None
         self._region_text = None
         self._drag = None
@@ -353,7 +373,7 @@ class _Viewer:
         self.tool_row.pack(fill=tk.X, padx=4, pady=4)
         self.gamma_var = tk.BooleanVar(value=False)
         self.gamma_button = ttk.Checkbutton(
-            self.tool_row, text="Gamma 2,2", variable=self.gamma_var, command=self._toggle_gamma
+            self.tool_row, text="Gamma 2.2", variable=self.gamma_var, command=self._toggle_gamma
         )
         self.space_var = tk.StringVar(value=SPACES[0])
         self.space_combo = ttk.Combobox(
@@ -362,12 +382,12 @@ class _Viewer:
         self.space_combo.bind("<<ComboboxSelected>>", lambda _event: self._change_color())
         self.demo_var = tk.StringVar(value=DEMOSAIC[0])
         self.demo_combo = ttk.Combobox(
-            self.tool_row, textvariable=self.demo_var, values=DEMOSAIC, state="readonly", width=16
+            self.tool_row, textvariable=self.demo_var, values=DEMOSAIC, state="readonly", width=18
         )
         self.demo_combo.bind("<<ComboboxSelected>>", lambda _event: self._change_demo())
         self.clip_var = tk.BooleanVar(value=False)
         self.clip_button = ttk.Checkbutton(
-            self.tool_row, text="Vis klip", variable=self.clip_var, command=self._toggle_clip
+            self.tool_row, text="Show clip", variable=self.clip_var, command=self._toggle_clip
         )
         self.canvas = tk.Canvas(
             self.picture,
@@ -414,23 +434,38 @@ class _Viewer:
         self.file_text = _scroll_text(self.notebook)
         self.raw_text = _scroll_text(self.notebook)
         self.meta_frame = ttk.Frame(self.notebook)
-        columns = ("identifier", "description", "value")
+        meta_bar = ttk.Frame(self.meta_frame)
+        meta_bar.pack(side=tk.TOP, fill=tk.X, padx=6, pady=(6, 0))
+        ttk.Label(meta_bar, text="Filter").pack(side=tk.LEFT)
+        self.meta_filter = tk.StringVar()
+        ttk.Entry(meta_bar, textvariable=self.meta_filter).pack(
+            side=tk.LEFT, fill=tk.X, expand=True, padx=(6, 0)
+        )
+        columns = ("identifier", "description", "value", "vis")
         self.meta_table = ttk.Treeview(self.meta_frame, columns=columns, show="headings")
-        self.meta_table.heading("identifier", text="Identifikator")
-        self.meta_table.heading("description", text="Beskrivelse")
-        self.meta_table.heading("value", text="Værdi")
+        self.meta_table.heading("identifier", text="Identifier")
+        self.meta_table.heading("description", text="Description")
+        self.meta_table.heading("value", text="Value")
+        self.meta_table.heading("vis", text="")
         self.meta_table.column("identifier", width=160, stretch=False)
         self.meta_table.column("description", width=240, stretch=False)
         self.meta_table.column("value", width=360, stretch=True)
+        self.meta_table.column("vis", width=56, stretch=False, anchor="center")
         meta_scroll = ttk.Scrollbar(self.meta_frame, orient=tk.VERTICAL, command=self.meta_table.yview)
         self.meta_table.configure(yscrollcommand=meta_scroll.set)
         self.meta_table.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         meta_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self.meta_table.bind("<ButtonRelease-1>", self._metadata_click)
+        self.meta_filter.trace_add("write", lambda *_args: self._fill_metadata())
+        self.metadata_window = None
+        self.help_text = _scroll_text(self.notebook)
+        self.help_text.configure(wrap=tk.WORD)
+        _set_text(self.help_text, _HELP_TEXT)
         self._image_frames: list[ttk.Frame] = []
         self.spinner = ttk.Frame(self.canvas, padding=12, style="Spinner.TFrame")
         self.spinner_label = ttk.Label(self.spinner, text="·", style="Spinner.TLabel")
         self.spinner_label.pack(pady=(0, 8))
-        ttk.Button(self.spinner, text="Annuller", command=self._cancel_current).pack()
+        ttk.Button(self.spinner, text="Cancel", command=self._cancel_current).pack()
         self._rebuild_tabs()
 
         self.canvas.bind("<MouseWheel>", self._wheel)
@@ -442,6 +477,13 @@ class _Viewer:
         self.canvas.bind("<Motion>", self._hover)
         self.canvas.bind("<Configure>", self._configure)
         self.root.bind("<Escape>", self._escape)
+        for sequence, handler in (
+            ("<Control-0>", self._zoom_fit_key),
+            ("<Control-Key-0>", self._zoom_fit_key),
+            ("<Control-1>", self._zoom_100_key),
+            ("<Control-Key-1>", self._zoom_100_key),
+        ):
+            self.root.bind(sequence, handler)
         self.root.bind("<KeyPress-Shift_L>", lambda _event: self._set_shift(True))
         self.root.bind("<KeyPress-Shift_R>", lambda _event: self._set_shift(True))
         self.root.bind("<KeyRelease-Shift_L>", lambda _event: self._set_shift(False))
@@ -464,8 +506,11 @@ class _Viewer:
         self._request_picture()
 
     def _present_display(self) -> None:
-        if self.fitted or self.zoom_var.get() == "Fit":
+        if self.fitted:
+            self._anchor = None
             self._fit()
+        elif self._anchor is not None:
+            self._restore_view()
         else:
             self._render()
         self._update_tools()
@@ -582,7 +627,7 @@ class _Viewer:
             if self._workers == 0 and not self._busy and self._pending is None:
                 return
             time.sleep(0.02)
-        raise TimeoutError("beregningen blev ikke færdig")
+        raise TimeoutError("the calculation did not finish")
 
     def _rebuild_tabs(self, keep: str | None = None) -> None:
         self._building_tabs = True
@@ -597,9 +642,10 @@ class _Viewer:
             frame = ttk.Frame(self.notebook)
             self.notebook.add(frame, text=view.label)
             self._image_frames.append(frame)
-        self.notebook.add(self.file_text.master, text="Filindhold")
-        self.notebook.add(self.raw_text.master, text="Råbillede")
-        self.notebook.add(self.meta_frame, text="Metadata")
+        self.notebook.add(self.file_text.master, text=_INFO_TABS[0])
+        self.notebook.add(self.raw_text.master, text=_INFO_TABS[1])
+        self.notebook.add(self.meta_frame, text=_INFO_TABS[2])
+        self.notebook.add(self.help_text.master, text=_INFO_TABS[3])
         names = [view.label for view in self.views] + list(_INFO_TABS)
         chosen = names.index(current) if current in names else self.index
         self.notebook.select(chosen)
@@ -839,18 +885,65 @@ class _Viewer:
             return
         choice = self.zoom_var.get()
         if choice == "Fit":
+            self._anchor = None
             self.fitted = True
             self._fit()
             return
         self._zoom_to(_ZOOM_SCALE[choice])
 
+    def _zoom_fit_key(self, _event=None) -> None:
+        self.zoom_var.set("Fit")
+        self._choose_zoom()
+
+    def _zoom_100_key(self, _event=None) -> None:
+        self.zoom_var.set("100 %")
+        self._choose_zoom()
+
+    def _remember_view(self) -> None:
+        """Keep the visible fraction of the picture across the next reload."""
+        if self.display is None or self.fitted or self.scale <= 0:
+            self._anchor = None
+            return
+        height, width = self.display.shape[:2]
+        if width <= 0 or height <= 0:
+            self._anchor = None
+            return
+        canvas_w, canvas_h = self._canvas_size()
+        center_x, center_y = self._to_image(canvas_w / 2, canvas_h / 2)
+        self._anchor = (
+            center_x / width,
+            center_y / height,
+            (canvas_w / self.scale) / width,
+            (canvas_h / self.scale) / height,
+        )
+
+    def _restore_view(self) -> None:
+        anchor = self._anchor
+        self._anchor = None
+        if self.display is None or anchor is None:
+            self._fit()
+            return
+        frac_x, frac_y, frac_w, _frac_h = anchor
+        height, width = self.display.shape[:2]
+        canvas_w, canvas_h = self._canvas_size()
+        if frac_w <= 0 or width <= 0 or height <= 0:
+            self._fit()
+            return
+        self.scale = min(max(canvas_w / (frac_w * width), _ZOOM_MIN), max(_ZOOM_MAX, self.scale))
+        self.offset = (
+            frac_x * width - canvas_w / (2 * self.scale),
+            frac_y * height - canvas_h / (2 * self.scale),
+        )
+        self.fitted = False
+        self._render()
+
     def _select(self, index: int) -> None:
+        self._remember_view()
         self.index = index
         if not self._has_rgb_picture():
             self._close_histogram()
         self.selection = None
         self._region_text = None
-        self.fitted = True
         self._show_current()
         self._set_readout("", "")
 
@@ -910,7 +1003,7 @@ class _Viewer:
                 self._mark_current()
             self._rebuild_tabs(self.views[self.index].label)
             self._refresh_info()
-            self.fitted = True
+            self._remember_view()
             self._show_current()
             self._set_readout("", "")
             if self.on_loaded is not None:
@@ -953,7 +1046,7 @@ class _Viewer:
                 if linear is None:
                     if method == "2×2":
                         linear = camera_linear(picture)
-                    elif method == "Nærmeste nabo":
+                    elif method == "Nearest neighbor":
                         linear = nearest_linear(picture)
                     else:
                         linear = demosaic_linear(path, method, shot)
@@ -1026,7 +1119,7 @@ class _Viewer:
         store = self._dual_demo_cache if shot else self._demo_cache
         cached = store.get(method)
         if cached is None:
-            if method == "Nærmeste nabo":
+            if method == "Nearest neighbor":
                 cached = nearest_linear(frame)
             else:
                 cached = demosaic_linear(self.path, method, shot)
@@ -1081,10 +1174,9 @@ class _Viewer:
     def _change_demo(self) -> None:
         if not self._is_camera():
             return
+        self._remember_view()
         self.selection = None
         self._region_text = None
-        self.fitted = True
-        self.zoom_var.set("Fit")
         self._set_readout("", "")
         self._request_picture()
 
@@ -1263,7 +1355,10 @@ class _Viewer:
         gap = 6
         label = canvas.create_text(2, y, text="Sensor:", anchor="w", fill=_FG)
         label_right = canvas.bbox(label)[2]
-        black_item = canvas.create_text(label_right + gap, y, text=str(black), anchor="w", fill=_FG)
+        sample = f"{value:.1f}" if self.selection is not None else str(int(round(value)))
+        sample_item = canvas.create_text(label_right + gap, y, text=sample, anchor="w", fill=_FG)
+        sample_right = canvas.bbox(sample_item)[2]
+        black_item = canvas.create_text(sample_right + gap, y, text=str(black), anchor="w", fill=_FG)
         black_right = canvas.bbox(black_item)[2]
         white_item = canvas.create_text(width - 2, y, text=str(white), anchor="e", fill=_FG)
         white_left = canvas.bbox(white_item)[0]
@@ -1481,11 +1576,11 @@ class _Viewer:
 
     def selection_label(self) -> str:
         if self.selection is None:
-            return "Hele billedet"
+            return "Whole picture"
         height, width = self.display.shape[:2]
         bounds = pixel_bounds(self.selection, height, width)
         if bounds is None:
-            return "Hele billedet"
+            return "Whole picture"
         return format_position(bounds)
 
     def _has_rgb_picture(self) -> bool:
@@ -1513,7 +1608,7 @@ class _Viewer:
         if self._has_rgb_picture():
             charts = self.current_histograms()
         counts = charts[0][1] if charts else np.zeros(256, dtype=np.int64)
-        color = _bar_color(charts[0][0]) if charts else _bar_color("Alle")
+        color = _bar_color(charts[0][0]) if charts else _bar_color("All")
         _draw_bars(self.mini, counts, color)
 
     def _refresh_info(self) -> None:
@@ -1524,17 +1619,68 @@ class _Viewer:
             return
         _set_text(self.file_text, format_contents(self.contents))
         _set_text(self.raw_text, format_frame(self.frame))
+        self._fill_metadata()
+
+    def _fill_metadata(self) -> None:
         self.meta_table.delete(*self.meta_table.get_children())
-        if self._metadata_error:
-            self.meta_table.insert("", tk.END, values=("", "ExifTool", self._metadata_error))
+        if self.frame is None or self.path is None:
             return
+        if self._metadata_error:
+            self.meta_table.insert("", tk.END, values=("", "ExifTool", self._metadata_error, ""))
+            return
+        query = self.meta_filter.get().casefold()
         for index, row in enumerate(self._metadata_rows or ()):
+            fields = (row.identifier, row.description, row.value)
+            if query and not any(query in field.casefold() for field in fields):
+                continue
+            vis = "Show" if len(row.value) > 400 else ""
             self.meta_table.insert(
                 "",
                 tk.END,
                 iid=str(index),
-                values=(row.identifier, row.description, row.value),
+                values=(row.identifier, row.description, metadata_cell(row.value), vis),
             )
+
+    def _metadata_click(self, event) -> None:
+        if self.meta_table.identify_column(event.x) != "#4":
+            return
+        iid = self.meta_table.identify_row(event.y)
+        if not iid or self._metadata_rows is None:
+            return
+        row = self._metadata_rows[int(iid)]
+        if len(row.value) <= 400:
+            return
+        self._open_metadata(row)
+
+    def _open_metadata(self, row) -> None:
+        if self.metadata_window is not None:
+            self.metadata_window.destroy()
+        top = tk.Toplevel(self.root)
+        top.title(row.description or row.identifier)
+        top.configure(bg=_BG)
+        top.protocol("WM_DELETE_WINDOW", self._close_metadata)
+        text = tk.Text(
+            top,
+            wrap=tk.WORD,
+            bg="#252525",
+            fg=_FG,
+            insertbackground=_FG,
+            highlightthickness=0,
+            borderwidth=0,
+        )
+        scroll = ttk.Scrollbar(top, orient=tk.VERTICAL, command=text.yview)
+        text.configure(yscrollcommand=scroll.set)
+        text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        text.insert("1.0", row.value)
+        text.configure(state=tk.DISABLED)
+        self.metadata_window = top
+        self.metadata_text = text
+
+    def _close_metadata(self) -> None:
+        if self.metadata_window is not None:
+            self.metadata_window.destroy()
+            self.metadata_window = None
 
 
 class _HistogramWindow:
@@ -1546,7 +1692,7 @@ class _HistogramWindow:
         self.top.protocol("WM_DELETE_WINDOW", self.close)
         bar = ttk.Frame(self.top)
         bar.pack(fill=tk.X)
-        ttk.Button(bar, text="Hele billedet", command=viewer._clear_selection).pack(
+        ttk.Button(bar, text="Whole picture", command=viewer._clear_selection).pack(
             side=tk.LEFT, padx=4, pady=4
         )
         self.status = ttk.Label(bar, anchor="w")
@@ -1561,7 +1707,7 @@ class _HistogramWindow:
         charts = self.viewer.current_histograms()
         self.status.config(text=self.viewer.selection_label())
         if not charts:
-            charts = tuple((name, np.zeros(256, dtype=np.int64)) for name in ("Alle", "Rød", "Grøn", "Blå"))
+            charts = tuple((name, np.zeros(256, dtype=np.int64)) for name in ("All", "Red", "Green", "Blue"))
         for title, counts in charts:
             ttk.Label(self.body, text=title, anchor="w").pack(fill=tk.X, padx=8)
             canvas = tk.Canvas(self.body, width=520, height=110, bg=_BG, highlightthickness=0)
@@ -1600,11 +1746,10 @@ def _set_text(widget: tk.Text, value: str) -> None:
 
 
 def _matching_index(views: tuple[ImageView, ...], previous: ImageView, index: int) -> int:
+    del index
     for candidate, view in enumerate(views):
-        if view.key == previous.key and view.label == previous.label:
+        if view.key == previous.key:
             return candidate
-    if index < len(views) and views[index].key == previous.key:
-        return index
     return 0
 
 
@@ -1615,11 +1760,11 @@ def _normalize(start: tuple[float, float], end: tuple[float, float]):
 
 
 def _bar_color(title: str) -> str:
-    if title.startswith("Rød"):
+    if title.startswith("Red"):
         return "#c04040"
-    if title.startswith("Blå"):
+    if title.startswith("Blue"):
         return "#4060c0"
-    if title == "Alle":
+    if title == "All":
         return "#b0b0b0"
     return "#2e8b57"
 

@@ -24,29 +24,31 @@ class ImageView:
 
 _JPEG_LABEL = {
     "THMB": "JPEG Mini",
-    "mdat": "JPEG Fuld",
+    "mdat": "JPEG Full",
 }
 
 
 def image_views(contents: tuple[ContentItem, ...], dual: bool = False) -> tuple[ImageView, ...]:
     """Bayer data, the color image built from it, then each embedded JPEG.
 
-    ``dual`` adds the CRX_DUAL mosaic and its developed picture after the main pair.
+    A dual-pixel file lists both halves first. A file without that track uses
+    one Bayer tab and one RAW tab.
     """
-    views = [
-        ImageView("raw", "Bayer-Data"),
-        ImageView("camera", "RAW"),
-    ]
     if dual:
-        views.extend(
-            [
-                ImageView("raw-dual", "Bayer-Dual"),
-                ImageView("camera-dual", "RAW-Dual"),
-            ]
-        )
+        views = [
+            ImageView("raw", "Bayer A+B"),
+            ImageView("raw-dual", "Bayer A"),
+            ImageView("camera", "RAW A+B"),
+            ImageView("camera-dual", "RAW A"),
+        ]
+    else:
+        views = [
+            ImageView("raw", "Bayer"),
+            ImageView("camera", "RAW"),
+        ]
     for item in contents:
         if item.image is None:
             continue
-        label = _JPEG_LABEL.get(item.name, "JPEG Mellem")
+        label = _JPEG_LABEL.get(item.name, "JPEG Medium")
         views.append(ImageView("jpeg", label, item.image, item.width, item.height))
     return tuple(views)

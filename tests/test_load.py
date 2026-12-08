@@ -90,10 +90,10 @@ class LoadCr3Tests(unittest.TestCase):
         with redirect_stdout(buffer):
             main([str(IMAGES / "838A3567.CR3")])
         text = buffer.getvalue()
-        self.assertIn("form: 5488 x 8222", text)
-        self.assertIn("mønster: RGGB", text)
-        self.assertIn("hvidbalance: (1907.0, 1024.0, 1591.0, 1024.0)", text)
-        self.assertIn("indhold:", text)
+        self.assertIn("shape: 5488 x 8222", text)
+        self.assertIn("pattern: RGGB", text)
+        self.assertIn("white balance: (1907.0, 1024.0, 1591.0, 1024.0)", text)
+        self.assertIn("contents:", text)
         self.assertIn("THMB", text)
 
     def test_dual_shot_is_missing_on_a_normal_cr3(self) -> None:
@@ -107,13 +107,13 @@ class ContentsTests(unittest.TestCase):
     def test_lists_previews_in_local_cr3(self) -> None:
         items = read_contents(IMAGES / "_38A5551.CR3")
         by_name = {item.name: item for item in items}
-        self.assertEqual(by_name["ftyp"].summary, "Filtype. Canon CR3 (crx).")
+        self.assertEqual(by_name["ftyp"].summary, "File type. Canon CR3 (crx).")
         self.assertEqual((by_name["THMB"].width, by_name["THMB"].height), (160, 120))
         self.assertEqual((by_name["uuid"].width, by_name["uuid"].height), (1620, 1080))
         self.assertEqual((by_name["mdat"].width, by_name["mdat"].height), (8192, 5464))
         text = format_contents(items)
-        self.assertIn("XMP-tekst", text)
-        self.assertIn("komprimerede sensor", text)
+        self.assertIn("XMP text", text)
+        self.assertIn("compressed sensor", text)
 
 
 if __name__ == "__main__":

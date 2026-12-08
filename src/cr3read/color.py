@@ -86,7 +86,7 @@ def camera_to_xyz_matrix(rgb_xyz_matrix: np.ndarray) -> np.ndarray:
 
 DEMOSAIC = (
     "2×2",
-    "Nærmeste nabo",
+    "Nearest neighbor",
     "LINEAR",
     "AHD",
     "DCB",
@@ -333,7 +333,7 @@ def raw_histograms(
             (_plane_title(frame.pattern, index, plane.name), _counts(values, black, frame.white_level))
         )
     combined = np.concatenate(parts) if parts else np.array([], dtype=np.uint16)
-    return (("Alle", _counts(combined, low, frame.white_level)), *series)
+    return (("All", _counts(combined, low, frame.white_level)), *series)
 
 
 def camera_histograms(codes: np.ndarray) -> tuple[tuple[str, np.ndarray], ...]:
@@ -345,10 +345,10 @@ def camera_histograms(codes: np.ndarray) -> tuple[tuple[str, np.ndarray], ...]:
     values = np.asarray(codes)
     if values.size == 0:
         empty = _counts(np.array([]), 0, 256)
-        return tuple((name, empty) for name in ("Alle", "Rød", "Grøn", "Blå"))
+        return tuple((name, empty) for name in ("All", "Red", "Green", "Blue"))
     channels = [values[..., index].ravel() for index in range(values.shape[-1])]
     everything = np.concatenate(channels)
-    named = ("Alle", "Rød", "Grøn", "Blå")
+    named = ("All", "Red", "Green", "Blue")
     return tuple((name, _counts(channel, 0, 256)) for name, channel in zip(named, (everything, *channels), strict=True))
 
 
@@ -431,7 +431,7 @@ def _plane_levels(frame: RawFrame, letter: str, used: set[int]) -> tuple[int, fl
 
 def _plane_title(pattern: str, index: int, letter: str) -> str:
     if pattern == "RGGB":
-        return ("Rød", "Grøn, røde rækker", "Grøn, blå rækker", "Blå")[index]
+        return ("Red", "Green, red rows", "Green, blue rows", "Blue")[index]
     return f"{letter} {index + 1}"
 
 

@@ -33,7 +33,7 @@ from cr3read.color import (
     raw_histograms,
 )
 from cr3read.container import format_contents, has_dual_raw, read_contents
-from cr3read.info import format_frame, read_metadata
+from cr3read.info import MetadataRow, format_frame, read_metadata
 from cr3read.load import RawFrame, load_cr3
 from cr3read.show import _Viewer, clockwise, rotate_tiles
 from cr3read.views import image_views
@@ -59,7 +59,7 @@ class ViewListTests(unittest.TestCase):
         self.assertEqual([view.key for view in views], ["raw", "camera", "jpeg", "jpeg", "jpeg"])
         self.assertEqual(
             [view.label for view in views],
-            ["Bayer-Data", "RAW", "JPEG Mini", "JPEG Mellem", "JPEG Fuld"],
+            ["Bayer", "RAW", "JPEG Mini", "JPEG Medium", "JPEG Full"],
         )
         self.assertEqual(
             [(view.width, view.height) for view in views[2:]],
@@ -70,7 +70,7 @@ class ViewListTests(unittest.TestCase):
         dual = image_views((), dual=True)
         self.assertEqual(
             [view.label for view in dual],
-            ["Bayer-Data", "RAW", "Bayer-Dual", "RAW-Dual"],
+            ["Bayer A+B", "Bayer A", "RAW A+B", "RAW A"],
         )
 
     def test_track_five_marks_a_dual_file(self) -> None:
@@ -116,7 +116,7 @@ class HistogramTests(unittest.TestCase):
         bayer = np.arange(16, dtype=np.uint16).reshape(4, 4)
         frame = _frame(bayer)
         full = raw_histograms(frame)
-        self.assertEqual([name for name, _counts in full], ["Alle", "Rød", "Grøn, røde rækker", "Grøn, blå rækker", "Blå"])
+        self.assertEqual([name for name, _counts in full], ["All", "Red", "Green, red rows", "Green, blue rows", "Blue"])
         self.assertEqual(int(full[0][1].sum()), 16)
         self.assertEqual(int(full[1][1].sum()), 4)
         red = np.histogram([0, 2, 8, 10], bins=256, range=(0, 16))[0]
@@ -140,7 +140,7 @@ class HistogramTests(unittest.TestCase):
         red_bin = int(codes[0, 0, 0])
         self.assertGreater(red_bin, 80)
         self.assertLess(red_bin, 170)
-        self.assertEqual([name for name, _counts in charts], ["Alle", "Rød", "Grøn", "Blå"])
+        self.assertEqual([name for name, _counts in charts], ["All", "Red", "Green", "Blue"])
         self.assertEqual(int(charts[1][1][red_bin]), 1)
         self.assertEqual(int(charts[2][1][0]), 1)
         self.assertEqual(int(charts[3][1][255]), 1)
@@ -200,8 +200,8 @@ class InformationTests(unittest.TestCase):
         path = IMAGES / "_38A5551.CR3"
         frame = load_cr3(path)
         contents = read_contents(path)
-        self.assertIn("indhold:", format_contents(contents))
-        self.assertIn("mønster:", format_frame(frame))
+        self.assertIn("contents:", format_contents(contents))
+        self.assertIn("pattern:", format_frame(frame))
         rows = read_metadata(path)
         exposure = next(
             row for row in rows if row.description == "Exposure Time" and row.value == "1/25"
@@ -261,7 +261,7 @@ class SizeTests(unittest.TestCase):
         viewer.notebook.select(1)
         viewer.wait_idle(root)
         self.assertEqual(viewer.resolution.cget("text"), "1 x 1")
-        viewer.demo_var.set("Nærmeste nabo")
+        viewer.demo_var.set("Nearest neighbor")
         viewer._change_demo()
         viewer.wait_idle(root)
         self.assertEqual(viewer.resolution.cget("text"), "2 x 2")
@@ -301,7 +301,21 @@ class WindowTests(unittest.TestCase):
             for item in viewer.sensor_line.find_all()
             if viewer.sensor_line.type(item) == "text"
         ]
-        self.assertEqual(set(texts), {"Sensor:", str(black), str(viewer.frame.white_level)})
+        self.assertEqual(texts[0], "Sensor:")
+        self.assertEqual(texts[1], str(int(round(sensor))))
+        self.assertEqual(
+            set(texts),
+            {"Sensor:", str(int(round(sensor))), str(black), str(viewer.frame.white_level)},
+        )
+        viewer.selection = (0, 0, 2, 2)
+        viewer._set_readout(place, colors, sensor=1000.5, black=black)
+        mean_texts = [
+            viewer.sensor_line.itemcget(item, "text")
+            for item in viewer.sensor_line.find_all()
+            if viewer.sensor_line.type(item) == "text"
+        ]
+        self.assertEqual(mean_texts[1], "1000.5")
+        viewer.selection = None
         self.assertNotIn("sensor", colors)
 
         def mark_types(value: float) -> set[str]:
@@ -335,9 +349,9 @@ class WindowTests(unittest.TestCase):
         viewer.wait_idle(root)
         self.assertIsNone(viewer.histogram_window)
         names = [viewer.notebook.tab(tab, "text") for tab in viewer.notebook.tabs()]
-        viewer.notebook.select(names.index("Råbillede"))
+        viewer.notebook.select(names.index("Sensor"))
         root.update()
-        self.assertEqual(viewer.notebook.tab(viewer.notebook.select(), "text"), "Råbillede")
+        self.assertEqual(viewer.notebook.tab(viewer.notebook.select(), "text"), "Sensor")
         self.assertEqual(str(viewer.zoom_combo.cget("state")), "disabled")
         self.assertIs(viewer.zoom_combo.master, viewer.place_label.master)
         self.assertEqual(int(viewer.zoom_combo.grid_info()["column"]), 2)
@@ -525,10 +539,115 @@ class OpenPathTests(unittest.TestCase):
         buffer = io.StringIO()
         with redirect_stdout(buffer):
             main([str(IMAGES / "838A3567.CR3")], pick_path=fail)
-        self.assertIn("form: 5488 x 8222", buffer.getvalue())
+        self.assertIn("shape: 5488 x 8222", buffer.getvalue())
 
     def test_cancel_leaves_without_error(self) -> None:
         main([], pick_path=lambda: None)
+
+
+def _view_fraction(viewer: _Viewer) -> tuple[float, float, float, float]:
+    height, width = viewer.display.shape[:2]
+    canvas_w, canvas_h = viewer._canvas_size()
+    center_x, center_y = viewer._to_image(canvas_w / 2, canvas_h / 2)
+    return (
+        center_x / width,
+        center_y / height,
+        (canvas_w / viewer.scale) / width,
+        (canvas_h / viewer.scale) / height,
+    )
+
+
+class HoldTests(unittest.TestCase):
+    def test_zoom_place_metadata_and_help(self) -> None:
+        frame = RawFrame(
+            np.array([[10, 20], [30, 40]], dtype=np.uint16),
+            "RGGB",
+            "RGBG",
+            (0, 0, 0, 0),
+            40,
+            (1.0, 1.0, 1.0, 1.0),
+            np.eye(4, 3),
+        )
+        root = tk.Tk()
+        viewer = _Viewer(root, IMAGES / "_38A5551.CR3", frame, (), None, None)
+        viewer.wait_idle(root)
+        names = [viewer.notebook.tab(tab, "text") for tab in viewer.notebook.tabs()]
+        self.assertEqual(names[-1], "Help")
+        page = viewer.help_text.get("1.0", "end")
+        for word in ("8 December 2026", "F5", "Ctrl+0", "Zoom", "Selection", "RGB"):
+            self.assertIn(word, page)
+
+        long_value = "a" * 400 + "NEEDLE"
+        viewer._metadata_rows = (
+            MetadataRow("Exif:Short", "Short name", "brief"),
+            MetadataRow("Exif:Long", "Long name", long_value),
+        )
+        viewer._metadata_error = None
+        viewer.meta_filter.set("needle")
+        self.assertEqual(viewer.meta_table.get_children(), ("1",))
+        shown = viewer.meta_table.item("1", "values")
+        self.assertEqual(shown[3], "Show")
+        self.assertNotIn("NEEDLE", shown[2])
+        viewer.meta_filter.set("short name")
+        self.assertEqual(viewer.meta_table.get_children(), ("0",))
+        self.assertEqual(viewer.meta_table.item("0", "values")[3], "")
+        viewer.meta_filter.set("Exif:Long")
+        self.assertEqual(viewer.meta_table.get_children(), ("1",))
+        viewer.meta_filter.set("zzz")
+        self.assertEqual(viewer.meta_table.get_children(), ())
+        viewer._open_metadata(viewer._metadata_rows[1])
+        self.assertIn("NEEDLE", viewer.metadata_text.get("1.0", "end"))
+        viewer._close_metadata()
+
+        viewer.notebook.select(0)
+        viewer.fitted = False
+        viewer.scale = 3
+        viewer.root.event_generate("<Control-Key-0>")
+        root.update()
+        self.assertEqual(viewer.zoom_var.get(), "Fit")
+        self.assertTrue(viewer.fitted)
+        viewer.root.event_generate("<Control-Key-1>")
+        root.update()
+        self.assertEqual(viewer.zoom_var.get(), "100 %")
+        self.assertAlmostEqual(viewer.scale, 1.0)
+        self.assertFalse(viewer.fitted)
+
+        viewer.display = np.zeros((80, 160, 3), dtype=np.uint8)
+        viewer.fitted = False
+        viewer.scale = 4
+        viewer.offset = (20.0, 10.0)
+        full = _view_fraction(viewer)
+        viewer._remember_view()
+        viewer.display = np.zeros((40, 80, 3), dtype=np.uint8)
+        viewer._restore_view()
+        medium = _view_fraction(viewer)
+        for start, end in zip(full, medium, strict=True):
+            self.assertAlmostEqual(start, end, places=5)
+
+        viewer.notebook.select(1)
+        viewer.wait_idle(root)
+        viewer.fitted = False
+        viewer.scale = 8
+        viewer.offset = (0.2, 0.1)
+        before_demo = _view_fraction(viewer)
+        viewer.demo_var.set("Nearest neighbor")
+        viewer._change_demo()
+        viewer.wait_idle(root)
+        after_demo = _view_fraction(viewer)
+        for start, end in zip(before_demo, after_demo, strict=True):
+            self.assertAlmostEqual(start, end, places=5)
+        self.assertFalse(viewer.fitted)
+
+        viewer.fitted = False
+        viewer.scale = 6
+        viewer.offset = (0.3, 0.2)
+        viewer._select(0)
+        viewer.wait_idle(root)
+        self.assertFalse(viewer.fitted)
+        self.assertAlmostEqual(viewer.scale, 6.0, places=5)
+        self.assertAlmostEqual(viewer.offset[0], 0.3, places=5)
+        self.assertAlmostEqual(viewer.offset[1], 0.2, places=5)
+        root.destroy()
 
 
 if __name__ == "__main__":

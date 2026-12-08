@@ -32,7 +32,7 @@ def main(argv: list[str] | None = None, pick_path=None) -> None:
     parser.add_argument(
         "--dual",
         action="store_true",
-        help="Åbn på Bayer-Dual, når filen har et CRX_DUAL-spor.",
+        help="Åbn på Bayer A, når filen har et CRX_DUAL-spor.",
     )
     args = parser.parse_args(argv)
     if args.npy is not None and args.path is None:

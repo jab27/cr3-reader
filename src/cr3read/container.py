@@ -10,14 +10,14 @@ _XMP = bytes.fromhex("be7acfcb97a942e89c71999491e3afac")
 _PREVIEW = bytes.fromhex("eaf42b5e1c984b88b9fbb7dc406e4d16")
 
 _CHILD_SUMMARY = {
-    "CNCV": "Canon-version af metadata-beholderen.",
-    "CCTP": "Canon-oplysninger om optagelsen.",
-    "CTBO": "Hvor filens spor begynder.",
-    "CMT1": "Exif-oplysninger.",
-    "CMT2": "Kameraets egne noter.",
-    "CMT3": "Udvidede Canon-metadata.",
-    "CMT4": "Flere Canon-metadata.",
-    "THMB": "JPEG-miniature.",
+    "CNCV": "Canon version of the metadata container.",
+    "CCTP": "Canon details about the exposure.",
+    "CTBO": "Where the file's tracks start.",
+    "CMT1": "Exif information.",
+    "CMT2": "The camera's own notes.",
+    "CMT3": "Extended Canon metadata.",
+    "CMT4": "Further Canon metadata.",
+    "THMB": "JPEG thumbnail.",
 }
 
 
@@ -84,11 +84,11 @@ def read_contents(path: str | Path) -> tuple[ContentItem, ...]:
         payload = offset + header
         if name == "ftyp":
             brand = data[payload : payload + 4].decode("latin1").strip()
-            items.append(ContentItem(name, size, f"Filtype. Canon CR3 ({brand})."))
+            items.append(ContentItem(name, size, f"File type. Canon CR3 ({brand})."))
         elif name == "moov":
             children = list(_boxes(data, payload, offset + size))
             tracks = sum(1 for _, child, _, _ in children if child == "trak")
-            items.append(ContentItem(name, size, f"Oversigt over {tracks} spor."))
+            items.append(ContentItem(name, size, f"Overview of {tracks} tracks."))
             for child_offset, child_name, child_header, child_size in children:
                 if child_name != "uuid":
                     continue
@@ -100,28 +100,28 @@ def read_contents(path: str | Path) -> tuple[ContentItem, ...]:
             kind = data[payload : payload + 16]
             body = payload + 16
             if kind == _CANON_META:
-                items.append(ContentItem(name, size, "Canons metadata og miniature."))
+                items.append(ContentItem(name, size, "Canon's metadata and thumbnail."))
                 items.extend(_canon_children(data, body, offset + size))
             elif kind == _XMP:
-                items.append(ContentItem(name, size, "XMP-tekst med billedeoplysninger."))
+                items.append(ContentItem(name, size, "XMP text with picture information."))
             elif kind == _PREVIEW:
                 image = _first_jpeg(data, body, offset + size)
-                items.append(_with_image("uuid", size, "Mellemstor JPEG-forhåndsvisning.", image))
+                items.append(_with_image("uuid", size, "Medium JPEG preview.", image))
             else:
-                items.append(ContentItem(name, size, "Ukendt UUID-sektion."))
+                items.append(ContentItem(name, size, "Unknown UUID section."))
         elif name == "free":
-            items.append(ContentItem(name, size, "Tom plads."))
+            items.append(ContentItem(name, size, "Padding."))
         elif name == "mdat":
             image = _first_jpeg(data, payload, offset + size)
-            items.append(_with_image(name, size, "Stor fremkaldt JPEG og den komprimerede sensor.", image))
+            items.append(_with_image(name, size, "Large developed JPEG and the compressed sensor.", image))
         else:
-            items.append(ContentItem(name, size, "Sektion i CR3-beholderen."))
+            items.append(ContentItem(name, size, "Section of the CR3 container."))
     return tuple(items)
 
 
 def format_contents(items: tuple[ContentItem, ...]) -> str:
     """Render the section list for the terminal."""
-    lines = ["indhold:"]
+    lines = ["contents:"]
     for item in items:
         summary = item.summary.removesuffix(".")
         if item.width is not None and item.height is not None:

@@ -29,15 +29,15 @@ def format_frame(frame: RawFrame) -> str:
     height, width = frame.bayer.shape
     return "\n".join(
         [
-            f"form: {height} x {width}",
+            f"shape: {height} x {width}",
             f"dtype: {frame.bayer.dtype}",
             f"min: {int(frame.bayer.min())}",
             f"max: {int(frame.bayer.max())}",
-            f"mønster: {frame.pattern}",
-            f"kanalrækkefølge: {frame.channel_order}",
-            f"sortniveau: {frame.black_level}",
-            f"hvidniveau: {frame.white_level}",
-            f"hvidbalance: {frame.white_balance}",
+            f"pattern: {frame.pattern}",
+            f"channel order: {frame.channel_order}",
+            f"black level: {frame.black_level}",
+            f"white level: {frame.white_level}",
+            f"white balance: {frame.white_balance}",
         ]
     )
 
@@ -61,7 +61,7 @@ def read_metadata(path: str | Path) -> tuple[MetadataRow, ...]:
     )
     if completed.returncode != 0:
         message = completed.stderr.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(message or "ExifTool fejlede")
+        raise RuntimeError(message or "ExifTool failed")
     payload = json.loads(completed.stdout.decode("utf-8"))
     if not payload:
         return ()
@@ -84,7 +84,11 @@ def _metadata_value(value) -> str:
         text = str(value)
     else:
         text = str(value)
-    text = " ".join(text.split())
-    if len(text) > _VALUE_LIMIT:
-        return text[:_VALUE_LIMIT] + "…"
-    return text
+    return " ".join(text.split())
+
+
+def metadata_cell(value: str) -> str:
+    """The table text for a metadata value. Long values keep a Show button."""
+    if len(value) > _VALUE_LIMIT:
+        return value[:_VALUE_LIMIT] + "…"
+    return value
