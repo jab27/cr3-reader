@@ -242,29 +242,27 @@ def show_images(
     contents: tuple[ContentItem, ...],
     pick_path=None,
     on_loaded=None,
-    prefer_dual: bool = False,
 ) -> None:
     """Open the viewer on one file."""
     _claim_windows_taskbar()
     root = tk.Tk()
-    _Viewer(root, Path(path), frame, contents, pick_path, on_loaded, prefer_dual)
+    _Viewer(root, Path(path), frame, contents, pick_path, on_loaded)
     root.mainloop()
 
 
-def show_browser(on_loaded=None, prefer_dual: bool = False) -> None:
+def show_browser(on_loaded=None) -> None:
     """Open the viewer with the file list and no picture yet."""
     _claim_windows_taskbar()
     root = tk.Tk()
-    _Viewer(root, None, None, (), None, on_loaded, prefer_dual)
+    _Viewer(root, None, None, (), None, on_loaded)
     root.mainloop()
 
 
 class _Viewer:
-    def __init__(self, root, path, frame, contents, pick_path, on_loaded, prefer_dual: bool = False):
+    def __init__(self, root, path, frame, contents, pick_path, on_loaded):
         self.root = root
         self.path = Path(path) if path is not None else None
         self.frame = frame
-        self.prefer_dual = prefer_dual
         self.dual_frame = None
         self.dual_linear = None
         self._dual_demo_cache: dict[str, np.ndarray] = {}
@@ -275,11 +273,6 @@ class _Viewer:
         self.dual = bool(self.path is not None and self.path.is_file() and has_dual_raw(self.path))
         self.views = image_views(contents, self.dual)
         self.index = 0
-        if prefer_dual:
-            for index, view in enumerate(self.views):
-                if view.key == "raw-dual":
-                    self.index = index
-                    break
         self.display = np.zeros((1, 1, 3), dtype=np.uint8)
         self.sensor = None
         self.camera_linear = None
@@ -991,11 +984,6 @@ class _Viewer:
             self._region_text = None
             self.turns = 0
             self.index = _matching_index(self.views, previous, self.index) if previous is not None else 0
-            if self.prefer_dual and previous is not None and previous.key == "raw":
-                for index, view in enumerate(self.views):
-                    if view.key == "raw-dual":
-                        self.index = index
-                        break
             self.root.title(self._window_title())
             if self.path.resolve().parent != self.folder:
                 self._fill_files(self.path.parent)

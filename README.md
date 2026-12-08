@@ -15,25 +15,17 @@ The Metadata tab reads tags with ExifTool. The program looks for it at `C:\Progr
 
 ## Command line
 
-Print the sensor facts and a list of the other sections in the file:
+Open the window on the folder browser:
+
+```powershell
+.venv\Scripts\python -m cr3read
+```
+
+Open one file:
 
 ```powershell
 .venv\Scripts\python -m cr3read photo.CR3
 ```
-
-Save the Bayer array as well. The same report is still printed:
-
-```powershell
-.venv\Scripts\python -m cr3read photo.CR3 --npy bayer.npy
-```
-
-Open the window on that file:
-
-```powershell
-.venv\Scripts\python -m cr3read photo.CR3 --show
-```
-
-With no path, the window opens on the folder browser. Add `--dual` to start on Bayer A when the file has a CRX_DUAL track.
 
 ## Window
 

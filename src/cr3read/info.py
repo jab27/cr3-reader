@@ -7,7 +7,6 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from cr3read.container import format_contents
 from cr3read.load import RawFrame
 
 _EXIFTOOL = Path(r"C:\Program Files\exif-tool\exiftool.exe")
@@ -25,7 +24,7 @@ class MetadataRow:
 
 
 def format_frame(frame: RawFrame) -> str:
-    """Sensor facts that used to be printed in the terminal."""
+    """Sensor facts shown on the Sensor tab."""
     height, width = frame.bayer.shape
     return "\n".join(
         [
@@ -40,11 +39,6 @@ def format_frame(frame: RawFrame) -> str:
             f"white balance: {frame.white_balance}",
         ]
     )
-
-
-def console_report(frame: RawFrame, contents) -> str:
-    """The short text still printed when no viewer is opened."""
-    return f"{format_frame(frame)}\n\n{format_contents(contents)}"
 
 
 def read_metadata(path: str | Path) -> tuple[MetadataRow, ...]:

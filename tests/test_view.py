@@ -9,6 +9,7 @@ import time
 import tkinter as tk
 import unittest
 from contextlib import redirect_stdout
+from unittest.mock import patch
 from pathlib import Path
 
 import numpy as np
@@ -532,14 +533,23 @@ class OverlayTests(unittest.TestCase):
 
 
 class OpenPathTests(unittest.TestCase):
-    def test_known_path_does_not_open_dialog(self) -> None:
+    def test_known_path_opens_the_window_without_a_dialog(self) -> None:
         def fail():
-            raise AssertionError("filvælgeren blev åbnet")
+            raise AssertionError("the file dialog opened")
+
+        shown = {}
+
+        def fake_show(path, frame, contents, pick_path=None, on_loaded=None):
+            shown["name"] = Path(path).name
+            shown["shape"] = frame.bayer.shape
+            self.assertIn("THMB", format_contents(contents))
 
         buffer = io.StringIO()
-        with redirect_stdout(buffer):
+        with redirect_stdout(buffer), patch("cr3read.__main__.show_images", fake_show):
             main([str(IMAGES / "838A3567.CR3")], pick_path=fail)
-        self.assertIn("shape: 5488 x 8222", buffer.getvalue())
+        self.assertEqual(shown["name"], "838A3567.CR3")
+        self.assertEqual(shown["shape"], (5488, 8222))
+        self.assertEqual(buffer.getvalue(), "")
 
     def test_cancel_leaves_without_error(self) -> None:
         main([], pick_path=lambda: None)
