@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import io
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr
 from pathlib import Path
 
 import numpy as np
+import rawpy
 
 from cr3read.__main__ import main
 from cr3read.container import format_contents, read_contents
@@ -79,32 +80,43 @@ class LoadCr3Tests(unittest.TestCase):
                 self.assertEqual(frame.black_level, (512, 512, 512, 512))
                 self.assertEqual(frame.white_level, 16383)
                 self.assertEqual(frame.white_balance, expected["white_balance"])
+                self.assertEqual(frame.rgb_xyz_matrix.shape, (4, 3))
+                self.assertGreater(float(np.abs(frame.rgb_xyz_matrix[:3]).sum()), 0.0)
                 self.assertEqual(int(frame.bayer.min()), expected["minimum"])
                 self.assertEqual(int(frame.bayer.max()), 16383)
 
-    def test_cli_prints_visible_frame(self) -> None:
-        buffer = io.StringIO()
-        with redirect_stdout(buffer):
-            main([str(IMAGES / "838A3567.CR3")])
-        text = buffer.getvalue()
-        self.assertIn("form: 5488 x 8222", text)
-        self.assertIn("mønster: RGGB", text)
-        self.assertIn("hvidbalance: (1907.0, 1024.0, 1591.0, 1024.0)", text)
-        self.assertIn("indhold:", text)
+    def test_sensor_text_describes_the_frame(self) -> None:
+        from cr3read.info import format_frame
+
+        frame = load_cr3(IMAGES / "838A3567.CR3")
+        text = f"{format_frame(frame)}\n\n{format_contents(read_contents(IMAGES / '838A3567.CR3'))}"
+        self.assertIn("shape: 5488 x 8222", text)
+        self.assertIn("pattern: RGGB", text)
+        self.assertIn("white balance: (1907.0, 1024.0, 1591.0, 1024.0)", text)
+        self.assertIn("contents:", text)
         self.assertIn("THMB", text)
+
+    def test_removed_options_are_rejected(self) -> None:
+        for args in (["--show"], ["--npy", "bayer.npy"], ["--dual"]):
+            with self.subTest(args=args), self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+                main(args)
+
+    def test_dual_shot_is_missing_on_a_normal_cr3(self) -> None:
+        with self.assertRaises(rawpy.LibRawRequestForNonexistentImageError):
+            load_cr3(IMAGES / "_38A5551.CR3", shot=1)
 
 
 class ContentsTests(unittest.TestCase):
     def test_lists_previews_in_local_cr3(self) -> None:
         items = read_contents(IMAGES / "_38A5551.CR3")
         by_name = {item.name: item for item in items}
-        self.assertEqual(by_name["ftyp"].summary, "Filtype. Canon CR3 (crx).")
+        self.assertEqual(by_name["ftyp"].summary, "File type. Canon CR3 (crx).")
         self.assertEqual((by_name["THMB"].width, by_name["THMB"].height), (160, 120))
         self.assertEqual((by_name["uuid"].width, by_name["uuid"].height), (1620, 1080))
         self.assertEqual((by_name["mdat"].width, by_name["mdat"].height), (8192, 5464))
         text = format_contents(items)
-        self.assertIn("XMP-tekst", text)
-        self.assertIn("komprimerede sensor", text)
+        self.assertIn("XMP text", text)
+        self.assertIn("compressed sensor", text)
 
 
 if __name__ == "__main__":

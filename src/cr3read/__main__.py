@@ -1,56 +1,36 @@
-"""Print Bayer metadata from a Canon CR3 file, and optionally save the array."""
+"""Open the CR3 viewer."""
 
 from __future__ import annotations
 
 import argparse
 from pathlib import Path
 
-import numpy as np
-
-from cr3read.container import format_contents, read_contents
-from cr3read.load import RawFrame, load_cr3
-from cr3read.show import show_planes
+from cr3read.container import read_contents
+from cr3read.load import load_cr3
+from cr3read.show import show_browser, show_images
 
 
-def format_frame(frame: RawFrame) -> str:
-    height, width = frame.bayer.shape
-    return "\n".join(
-        [
-            f"form: {height} x {width}",
-            f"dtype: {frame.bayer.dtype}",
-            f"min: {int(frame.bayer.min())}",
-            f"max: {int(frame.bayer.max())}",
-            f"mønster: {frame.pattern}",
-            f"kanalrækkefølge: {frame.channel_order}",
-            f"sortniveau: {frame.black_level}",
-            f"hvidniveau: {frame.white_level}",
-            f"hvidbalance: {frame.white_balance}",
-        ]
-    )
-
-
-def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(
-        description="Læs synlige Bayer-pixels fra en Canon CR3-fil."
-    )
-    parser.add_argument("path", type=Path, help="Sti til en .CR3-fil")
-    parser.add_argument("--npy", type=Path, help="Gem Bayer-arrayet som .npy")
+def main(argv: list[str] | None = None, pick_path=None) -> None:
+    parser = argparse.ArgumentParser(description="Open a Canon CR3 file.")
     parser.add_argument(
-        "--show",
-        action="store_true",
-        help="Vis de fire farveudsnit i et vindue",
+        "path",
+        nargs="?",
+        type=Path,
+        help="Path to a .CR3 file. Without one, the window opens on the folder browser.",
     )
     args = parser.parse_args(argv)
 
-    frame = load_cr3(args.path)
-    contents = read_contents(args.path)
-    print(format_frame(frame))
-    print()
-    print(format_contents(contents))
-    if args.npy is not None:
-        np.save(args.npy, frame.bayer)
-    if args.show:
-        show_planes(frame, args.path.name, contents)
+    path = args.path
+    if path is None:
+        if pick_path is None:
+            show_browser()
+            return
+        chosen = pick_path()
+        if not chosen:
+            return
+        path = Path(chosen)
+
+    show_images(path, load_cr3(path), read_contents(path), pick_path=pick_path)
 
 
 if __name__ == "__main__":

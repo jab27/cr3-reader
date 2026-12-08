@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -24,6 +24,7 @@ class RawFrame:
 
     ``black_level`` and ``white_balance`` follow ``channel_order``, which is
     LibRaw's channel order (often ``RGBG``), not the spatial ``pattern``.
+    ``rgb_xyz_matrix`` is rawpy's camera matrix with shape (4, 3).
     """
 
     bayer: np.ndarray
@@ -32,6 +33,9 @@ class RawFrame:
     black_level: tuple[int, int, int, int]
     white_level: int
     white_balance: tuple[float, float, float, float]
+    rgb_xyz_matrix: np.ndarray = field(
+        default_factory=lambda: np.zeros((4, 3), dtype=np.float64)
+    )
 
 
 def color_planes(frame: RawFrame) -> tuple[ColorPlane, ColorPlane, ColorPlane, ColorPlane]:
@@ -63,23 +67,38 @@ def bayer_pattern(channel_order: str, raw_pattern: np.ndarray) -> str:
     return "".join(letters)
 
 
-def load_cr3(path: str | Path) -> RawFrame:
+def open_raw(path: str | Path, shot: int = 0) -> rawpy.RawPy:
+    """Open a CR3 file with LibRaw.
+
+    ``shot`` must be chosen before the file is opened. ``rawpy.imread`` sets
+    it afterwards, and by then LibRaw has already picked the main RAW track.
+    """
+    raw = rawpy.RawPy()
+    raw.set_unpack_params(shot_select=shot)
+    raw.open_file(str(path))
+    return raw
+
+
+def load_cr3(path: str | Path, shot: int = 0) -> RawFrame:
     """Open a CR3 file and copy its visible Bayer pixels.
 
-    The copy is independent of LibRaw, so it stays valid after this returns.
-    Files LibRaw cannot decode raise LibRaw's own error.
+    ``shot`` 0 is the main RAW image. ``shot`` 1 is CRX_DUAL, the extra
+    full-size RAW in a dual pixel file (container track 5). LibRaw raises
+    if that image is not in the file. The copy is independent of LibRaw,
+    so it stays valid after this returns.
     """
     file_path = Path(path)
     if not file_path.is_file():
         raise FileNotFoundError(file_path)
 
-    with rawpy.imread(str(file_path)) as raw:
+    with open_raw(file_path, shot) as raw:
         bayer = np.array(raw.raw_image_visible, copy=True)
         channel_order = raw.color_desc.decode("ascii")
         pattern = bayer_pattern(channel_order, np.asarray(raw.raw_pattern))
         black_level = _four_ints(raw.black_level_per_channel, "black level")
         white_level = int(raw.white_level)
         white_balance = _four_floats(raw.camera_whitebalance, "white balance")
+        rgb_xyz_matrix = np.array(raw.rgb_xyz_matrix, dtype=np.float64, copy=True)
 
     if bayer.dtype != np.uint16:
         bayer = bayer.astype(np.uint16, copy=False)
@@ -90,6 +109,7 @@ def load_cr3(path: str | Path) -> RawFrame:
         black_level=black_level,
         white_level=white_level,
         white_balance=white_balance,
+        rgb_xyz_matrix=rgb_xyz_matrix,
     )
 
 
