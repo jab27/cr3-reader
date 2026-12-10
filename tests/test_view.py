@@ -36,7 +36,7 @@ from cr3read.color import (
 from cr3read.container import format_contents, has_dual_raw, read_contents
 from cr3read.info import MetadataRow, format_frame, read_metadata
 from cr3read.load import RawFrame, load_cr3
-from cr3read.show import _Viewer, clockwise, rotate_tiles
+from cr3read.show import _Viewer, _ab_same_place, clockwise, rotate_tiles
 from cr3read.views import image_views
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -555,6 +555,24 @@ class OpenPathTests(unittest.TestCase):
         main([], pick_path=lambda: None)
 
 
+def _line_texts(canvas) -> list[str]:
+    return [canvas.itemcget(item, "text") for item in canvas.find_all() if canvas.type(item) == "text"]
+
+
+def _ab_fraction(viewer: _Viewer) -> tuple[float, float, float, float]:
+    shown = viewer._ab_shown_layers()
+    height, width = shown[0].shape
+    canvas_w, canvas_h = viewer._ab_canvas_size()
+    center_x = viewer.offset[0] + canvas_w / (2 * viewer.scale)
+    center_y = viewer.offset[1] + canvas_h / (2 * viewer.scale)
+    return (
+        center_x / width,
+        center_y / height,
+        (canvas_w / viewer.scale) / width,
+        (canvas_h / viewer.scale) / height,
+    )
+
+
 def _view_fraction(viewer: _Viewer) -> tuple[float, float, float, float]:
     height, width = viewer.display.shape[:2]
     canvas_w, canvas_h = viewer._canvas_size()
@@ -583,6 +601,7 @@ class HoldTests(unittest.TestCase):
         viewer.wait_idle(root)
         names = [viewer.notebook.tab(tab, "text") for tab in viewer.notebook.tabs()]
         self.assertEqual(names[-1], "Help")
+        self.assertNotIn("A/B", names)
         page = viewer.help_text.get("1.0", "end")
         for word in ("8 December 2026", "F5", "Ctrl+0", "Zoom", "Selection", "RGB"):
             self.assertIn(word, page)
@@ -658,6 +677,195 @@ class HoldTests(unittest.TestCase):
         self.assertAlmostEqual(viewer.offset[0], 0.3, places=5)
         self.assertAlmostEqual(viewer.offset[1], 0.2, places=5)
         root.destroy()
+
+
+class ColorPlaceTests(unittest.TestCase):
+    def test_switching_bayer_color_keeps_the_same_place(self) -> None:
+        offset, scale = _ab_same_place(0, 1, (10.0, 15.0), 4.0)
+        self.assertAlmostEqual(scale, 4.0)
+        self.assertAlmostEqual(offset[0], 9.5)
+        self.assertAlmostEqual(offset[1], 15.0)
+        back, back_scale = _ab_same_place(1, 0, offset, scale)
+        self.assertAlmostEqual(back_scale, 4.0)
+        self.assertAlmostEqual(back[0], 10.0)
+        self.assertAlmostEqual(back[1], 15.0)
+
+
+class SplitTabTests(unittest.TestCase):
+    def test_ab_tab_shows_the_split(self) -> None:
+        black = (100, 100, 100, 100)
+        half = RawFrame(
+            np.full((4, 4), 300, dtype=np.uint16),
+            "RGGB",
+            "RGBG",
+            black,
+            1100,
+            (1.0, 1.0, 1.0, 1.0),
+        )
+        both = RawFrame(
+            np.full((4, 4), 500, dtype=np.uint16),
+            "RGGB",
+            "RGBG",
+            black,
+            1100,
+            (1.0, 1.0, 1.0, 1.0),
+        )
+        root = tk.Tk()
+        with patch("cr3read.show.has_dual_raw", return_value=True):
+            viewer = _Viewer(root, IMAGES / "_38A5551.CR3", both, (), None, None)
+        viewer.wait_idle(root)
+        names = [viewer.notebook.tab(tab, "text") for tab in viewer.notebook.tabs()]
+        self.assertEqual(names[2], "A/B Intensity")
+        self.assertEqual(names[1], "Bayer A")
+        viewer.frame = both
+        viewer.dual_frame = half
+        with patch("cr3read.show.load_cr3", side_effect=AssertionError("the file was read again")):
+            viewer.notebook.select(names.index("A/B Intensity"))
+            viewer.wait_idle(root)
+            self.assertIsNone(viewer._ab_last_rect)
+            self.assertEqual(list(viewer.ab_color_box["values"]), ["Red", "Green(R)", "Green(B)", "Blue"])
+            viewer._ab_zoom_at(20, 20, 4)
+            deadline = time.time() + 2
+            while time.time() < deadline and viewer._ab_last_rect is None:
+                root.update()
+                time.sleep(0.02)
+            viewer.wait_idle(root)
+        self.assertFalse(hasattr(viewer, "ab_text"))
+        self.assertEqual(list(viewer.ab_layer_box["values"]), ["AB-bayer", "B-calculated"])
+        self.assertIsNotNone(viewer._ab_photo)
+        self.assertIsNotNone(viewer._ab_last_rect)
+        root.destroy()
+
+    def test_readout_shows_the_sensor_lines(self) -> None:
+        root, viewer = _split_viewer()
+        viewer.wait_idle(root)
+        viewer.notebook.select(2)
+        viewer.wait_idle(root)
+        viewer.fitted = False
+        viewer.scale = 1.0
+        viewer.offset = (0.0, 0.0)
+        viewer._ab_show_sample(0.5, 0.5)
+        self.assertEqual(viewer.ab_place.cget("text"), "0 x 0")
+        self.assertNotIn("Divider", viewer.ab_place.cget("text"))
+        self.assertEqual(_line_texts(viewer.ab_sensor_ab), ["AB", "500", "100", "1100"])
+        self.assertEqual(_line_texts(viewer.ab_sensor_a), ["A", "300", "100", "1100"])
+        self.assertEqual(_line_texts(viewer.ab_sensor_b), ["B", "300", "100", "1100"])
+        for sensor in (viewer.ab_sensor_ab, viewer.ab_sensor_a, viewer.ab_sensor_b):
+            self.assertEqual(int(sensor.grid_info()["column"]), 1)
+            self.assertEqual(int(sensor.cget("height")), 22)
+        self.assertEqual(int(viewer.ab_place.grid_info()["column"]), 0)
+        self.assertEqual(viewer.ab_plot.master.pack_info()["side"], "right")
+        self.assertEqual(int(viewer.ab_plot.cget("width")), 320)
+        self.assertEqual(int(viewer.ab_plot.cget("height")), 360)
+        self.assertEqual(int(viewer.ab_levels.cget("width")), 320)
+        self.assertEqual(int(viewer.ab_levels.cget("height")), 120)
+        viewer.ab_layer.set("AB-bayer")
+        viewer._ab_layer_changed()
+        self.assertEqual(viewer.ab_sensor_b.grid_info(), {})
+        viewer.ab_layer.set("B-calculated")
+        viewer._ab_layer_changed()
+        viewer.wait_idle(root)
+        self.assertEqual(int(viewer.ab_sensor_b.grid_info()["column"]), 1)
+        viewer.turns = 1
+        viewer._ab_show_sample(1.5, 0.5)
+        self.assertEqual(viewer.ab_place.cget("text"), "0 x 0")
+        root.destroy()
+
+    def test_zoom_and_rotation_follow_the_other_tabs(self) -> None:
+        root, viewer = _split_viewer()
+        viewer.wait_idle(root)
+        viewer.fitted = False
+        viewer.scale = 4.0
+        viewer.offset = (0.4, 0.2)
+        viewer._render()
+        before = _view_fraction(viewer)
+        viewer.notebook.select(2)
+        viewer.wait_idle(root)
+        on_plane = _ab_fraction(viewer)
+        for index in (0, 2):
+            self.assertAlmostEqual(before[index], on_plane[index], places=4)
+        viewer._ab_zoom_at(30, 40, 2)
+        zoomed = _ab_fraction(viewer)
+        viewer.notebook.select(0)
+        viewer.wait_idle(root)
+        back = _view_fraction(viewer)
+        for index in (0, 2):
+            self.assertAlmostEqual(zoomed[index], back[index], places=4)
+        viewer.notebook.select(2)
+        viewer.wait_idle(root)
+        viewer._zoom_fit_key()
+        self.assertTrue(viewer.fitted)
+        viewer._rotate()
+        self.assertEqual(viewer.turns, 1)
+        self.assertTrue(viewer.fitted)
+        viewer.notebook.select(0)
+        self.assertEqual(viewer.turns, 1)
+        self.assertTrue(viewer.fitted)
+        root.destroy()
+
+    def test_next_dual_file_stays_on_ab_intensity(self) -> None:
+        root, viewer = _split_viewer()
+        viewer.wait_idle(root)
+        viewer.notebook.select(2)
+        viewer.wait_idle(root)
+        viewer.ab_color.set("Green(R)")
+        both = viewer.frame
+        with (
+            patch("cr3read.show.load_cr3", return_value=both),
+            patch("cr3read.show.read_contents", return_value=()),
+            patch("cr3read.show.read_metadata", return_value=()),
+            patch("cr3read.show.has_dual_raw", return_value=True),
+        ):
+            viewer._load_path(IMAGES / "_38A5552.CR3")
+            viewer.wait_idle(root)
+        self.assertEqual(viewer.notebook.tab(viewer.notebook.select(), "text"), "A/B Intensity")
+        self.assertEqual(viewer.ab_color.get(), "Green(R)")
+        root.destroy()
+
+    def test_next_file_without_dual_pixel_leaves_ab_intensity(self) -> None:
+        root, viewer = _split_viewer()
+        viewer.wait_idle(root)
+        viewer.notebook.select(2)
+        viewer.wait_idle(root)
+        both = viewer.frame
+        with (
+            patch("cr3read.show.load_cr3", return_value=both),
+            patch("cr3read.show.read_contents", return_value=()),
+            patch("cr3read.show.read_metadata", return_value=()),
+            patch("cr3read.show.has_dual_raw", return_value=False),
+        ):
+            viewer._load_path(IMAGES / "_38A5552.CR3")
+            viewer.wait_idle(root)
+        names = [viewer.notebook.tab(tab, "text") for tab in viewer.notebook.tabs()]
+        self.assertNotIn("A/B Intensity", names)
+        self.assertNotEqual(viewer.notebook.tab(viewer.notebook.select(), "text"), "A/B Intensity")
+        root.destroy()
+
+
+def _split_viewer():
+    black = (100, 100, 100, 100)
+    half = RawFrame(
+        np.full((4, 4), 300, dtype=np.uint16),
+        "RGGB",
+        "RGBG",
+        black,
+        1100,
+        (1.0, 1.0, 1.0, 1.0),
+    )
+    both = RawFrame(
+        np.full((4, 4), 500, dtype=np.uint16),
+        "RGGB",
+        "RGBG",
+        black,
+        1100,
+        (1.0, 1.0, 1.0, 1.0),
+    )
+    root = tk.Tk()
+    with patch("cr3read.show.has_dual_raw", return_value=True):
+        viewer = _Viewer(root, IMAGES / "_38A5551.CR3", both, (), None, None)
+    viewer.frame = both
+    viewer.dual_frame = half
+    return root, viewer
 
 
 if __name__ == "__main__":

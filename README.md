@@ -29,7 +29,7 @@ Open one file:
 
 ## Window
 
-A file without dual pixel has Bayer and RAW, then the embedded JPEGs. A dual-pixel file has Bayer A+B, Bayer A, RAW A+B, and RAW A before the JPEGs. Contents, Sensor, Metadata, and Help follow the pictures.
+A file without dual pixel has Bayer and RAW, then the embedded JPEGs. A dual-pixel file has Bayer A+B, Bayer A, A/B Intensity, RAW A+B, and RAW A before the JPEGs. A/B Intensity is only there for a dual-pixel file. It layers Bayer A and Bayer B and plots the black-subtracted light in the visible area. Contents, Sensor, Metadata, and Help follow the pictures.
 
 On Bayer, **Gamma 2.2** brightens the preview and **Show clip** marks pixels that sit on the black or white edge. Purple is black clip and yellow is white clip. On RAW, the color space and demosaic method can be changed. The wheel zooms around the pointer. Shift-drag marks an area, and the numbers at the bottom are that pixel or the average of the selection. Ctrl+0 fits the picture and Ctrl+1 is 100%. F5 reloads the folder list.
 
