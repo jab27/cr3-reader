@@ -501,6 +501,15 @@ class _Viewer:
         self.ab_sensor_ab.grid(row=0, column=1, sticky="ew")
         self.ab_sensor_a.grid(row=1, column=1, sticky="ew")
         self.ab_sensor_b.grid(row=2, column=1, sticky="ew")
+        self.ab_zoom_combo = ttk.Combobox(
+            readout,
+            textvariable=self.zoom_var,
+            values=_ZOOM_CHOICES,
+            state="readonly",
+            width=8,
+        )
+        self.ab_zoom_combo.grid(row=0, column=2, sticky="e")
+        self.ab_zoom_combo.bind("<<ComboboxSelected>>", self._choose_zoom)
         for sensor in (self.ab_sensor_ab, self.ab_sensor_a, self.ab_sensor_b):
             sensor.bind("<Configure>", lambda _event: self._ab_draw_sensor_rows())
         self.ab_canvas.bind("<Configure>", self._ab_configured)
@@ -513,10 +522,7 @@ class _Viewer:
         self.ab_canvas.bind("<Motion>", self._ab_pointer)
         self.ab_canvas.bind("<Leave>", lambda _event: self._ab_clear_readout())
         self._image_frames: list[ttk.Frame] = []
-        self.spinner = ttk.Frame(self.canvas, padding=12, style="Spinner.TFrame")
-        self.spinner_label = ttk.Label(self.spinner, text="·", style="Spinner.TLabel")
-        self.spinner_label.pack(pady=(0, 8))
-        ttk.Button(self.spinner, text="Cancel", command=self._cancel_current).pack()
+        self._build_spinner(self.canvas)
         self._rebuild_tabs()
 
         self.canvas.bind("<MouseWheel>", self._wheel)
@@ -567,24 +573,28 @@ class _Viewer:
         self._update_tools()
         self._request_histogram()
 
-    def _begin_job(self, work, done) -> None:
+    def _begin_job(self, work, done, spinner: bool = True) -> None:
         if self._inside_finish:
-            self._pending = (work, done)
+            self._pending = (work, done, spinner)
             return
         if self._busy:
             if self._cancel_event is not None:
                 self._cancel_event.set()
-            self._pending = (work, done)
+            self._pending = (work, done, spinner)
             return
-        self._launch(work, done)
+        self._launch(work, done, spinner)
 
-    def _launch(self, work, done) -> None:
+    def _launch(self, work, done, spinner: bool = True) -> None:
         self._job_serial += 1
         serial = self._job_serial
         cancel = threading.Event()
         self._cancel_event = cancel
         self._workers += 1
-        self._show_spinner()
+        if spinner:
+            self._show_spinner()
+        else:
+            self._busy = True
+            self._stop_spin_widget()
 
         def run() -> None:
             error = None
@@ -651,8 +661,19 @@ class _Viewer:
             return
         self._clear_selection()
 
+    def _build_spinner(self, parent: tk.Misc) -> None:
+        self.spinner = ttk.Frame(parent, padding=12, style="Spinner.TFrame")
+        self.spinner_label = ttk.Label(self.spinner, text="·", style="Spinner.TLabel")
+        self.spinner_label.pack(pady=(0, 8))
+        ttk.Button(self.spinner, text="Cancel", command=self._cancel_current).pack()
+
     def _show_spinner(self) -> None:
         self._busy = True
+        parent = self.ab_canvas if self._on_ab_tab() else self.canvas
+        if self.spinner.master is not parent:
+            self._stop_spin_widget()
+            self.spinner.destroy()
+            self._build_spinner(parent)
         self.spinner.place(relx=0.5, rely=0.5, anchor="center")
         self.spinner.lift()
         self._spin()
@@ -660,10 +681,14 @@ class _Viewer:
     def _hide_spinner(self) -> None:
         self._busy = False
         self._cancel_event = None
+        self._stop_spin_widget()
+
+    def _stop_spin_widget(self) -> None:
         if self._spin_after is not None:
             self.root.after_cancel(self._spin_after)
             self._spin_after = None
-        self.spinner.place_forget()
+        if self.spinner.winfo_manager():
+            self.spinner.place_forget()
 
     def _spin(self) -> None:
         if not self._busy:
@@ -730,7 +755,7 @@ class _Viewer:
         self._leave_ab()
         self._show_selected_page()
         if view_index != self.index:
-            self._select(view_index, remember=False)
+            self._select(view_index, remember=not self._hold_anchor)
         elif came_from_ab:
             self._present_display()
             self._update_tools()
@@ -1155,7 +1180,7 @@ class _Viewer:
                 return
             self._show_report(result[1])
 
-        self._begin_job(work, done)
+        self._begin_job(work, done, spinner=False)
 
     def _show_report(self, report) -> None:
         self._draw_ab_plot(report)
@@ -1443,6 +1468,9 @@ class _Viewer:
         self._load_path(entry)
 
     def _choose_zoom(self, _event=None) -> None:
+        if self._on_ab_tab():
+            self._choose_ab_zoom()
+            return
         if not self._viewing_image():
             return
         choice = self.zoom_var.get()
@@ -1453,13 +1481,32 @@ class _Viewer:
             return
         self._zoom_to(_ZOOM_SCALE[choice])
 
-    def _zoom_fit_key(self, _event=None) -> None:
-        self.zoom_var.set("Fit")
-        if self._on_ab_tab():
+    def _choose_ab_zoom(self) -> None:
+        choice = self.zoom_var.get()
+        if choice == "Fit":
             self.fitted = True
             self._anchor = None
             self._ab_render()
             self._ab_schedule()
+            return
+        self._ab_zoom_to(_ZOOM_SCALE[choice])
+
+    def _ab_zoom_to(self, scale: float) -> None:
+        layers = self._ab_shown_layers()
+        if layers is None:
+            return
+        canvas_w, canvas_h = self._ab_canvas_size()
+        center_x, center_y = self._ab_to_image(canvas_w / 2, canvas_h / 2)
+        self.fitted = False
+        self.scale = scale
+        self.offset = (center_x - canvas_w / 2 / scale, center_y - canvas_h / 2 / scale)
+        self._ab_render()
+        self._ab_schedule()
+
+    def _zoom_fit_key(self, _event=None) -> None:
+        self.zoom_var.set("Fit")
+        if self._on_ab_tab():
+            self._choose_ab_zoom()
             return
         self._choose_zoom()
 
@@ -1842,6 +1889,8 @@ class _Viewer:
             self.clip_button.pack(side=tk.LEFT, padx=2)
         state = "readonly" if viewing else "disabled"
         self.zoom_combo.configure(state=state)
+        ab_state = "readonly" if self._on_ab_tab() and self.frame is not None else "disabled"
+        self.ab_zoom_combo.configure(state=ab_state)
         self._place_rotate_icon()
         if self.display is not None:
             height, width = self.display.shape[:2]

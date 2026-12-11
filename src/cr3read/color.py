@@ -384,10 +384,10 @@ def pixel_bounds(
 
 
 def format_position(position: tuple[int, int] | tuple[int, int, int, int]) -> str:
-    """Cursor ``X, Y``, or a selection ``[(startX, startY) - (slutX, slutY)]``."""
+    """Cursor ``X, Y``, or a selection ``[(startX x startY) - (slutX x slutY)]``."""
     if len(position) == 4:
         x0, y0, x1, y1 = position
-        return f"[({x0}, {y0}) - ({x1}, {y1})]"
+        return f"[({x0} x {y0}) - ({x1} x {y1})]"
     x, y = position
     return f"{x}, {y}"
 

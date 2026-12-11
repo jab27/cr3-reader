@@ -13,6 +13,7 @@ from unittest.mock import patch
 from pathlib import Path
 
 import numpy as np
+from PIL import Image
 
 from cr3read.__main__ import main
 from cr3read.color import (
@@ -37,7 +38,7 @@ from cr3read.container import format_contents, has_dual_raw, read_contents
 from cr3read.info import MetadataRow, format_frame, read_metadata
 from cr3read.load import RawFrame, load_cr3
 from cr3read.show import _Viewer, _ab_same_place, clockwise, rotate_tiles
-from cr3read.views import image_views
+from cr3read.views import ImageView, image_views
 
 ROOT = Path(__file__).resolve().parents[1]
 IMAGES = ROOT / "TestImages"
@@ -164,7 +165,7 @@ class ReadoutTests(unittest.TestCase):
         mean = mean_values(image, (0, 0, 2, 1))
         self.assertEqual(
             format_readout("jpeg", (0, 0, 2, 1), mean),
-            ("[(0, 0) - (2, 1)]", "R 40.0  G 50.0  B 60.0"),
+            ("[(0 x 0) - (2 x 1)]", "R 40.0  G 50.0  B 60.0"),
         )
 
     def test_colorspace_values_stay_inside_byte_range(self) -> None:
@@ -185,7 +186,7 @@ class ReadoutTests(unittest.TestCase):
         mean_rgb = mean_values(rgb, (0, 0, 2, 2))
         self.assertEqual(
             format_readout("raw", (0, 0, 2, 2), mean_rgb),
-            ("[(0, 0) - (2, 2)]", "R 85.0  G 0.0  B 0.0"),
+            ("[(0 x 0) - (2 x 2)]", "R 85.0  G 0.0  B 0.0"),
         )
         self.assertEqual(sensor_fraction(1, 0, 15), 1 / 15)
         self.assertEqual(sensor_fraction(-3, 0, 15), 0.0)
@@ -410,6 +411,13 @@ class WindowTests(unittest.TestCase):
         viewer._hide_spinner()
         root.update()
         self.assertEqual(viewer.spinner.winfo_manager(), "")
+        viewer.notebook.add(viewer.ab_frame, text="A/B Intensity")
+        viewer.notebook.select(viewer.notebook.tabs()[-1])
+        viewer._show_spinner()
+        root.update()
+        self.assertIs(viewer.spinner.master, viewer.ab_canvas)
+        self.assertEqual(viewer.spinner.winfo_manager(), "place")
+        viewer._hide_spinner()
         root.destroy()
 
 
@@ -679,6 +687,54 @@ class HoldTests(unittest.TestCase):
         root.destroy()
 
 
+def _jpeg(width: int, height: int) -> bytes:
+    image = Image.new("RGB", (width, height), (20, 30, 40))
+    buffer = io.BytesIO()
+    image.save(buffer, format="JPEG")
+    return buffer.getvalue()
+
+
+class RelativeZoomTests(unittest.TestCase):
+    def test_jpeg_tabs_keep_the_visible_fraction(self) -> None:
+        frame = RawFrame(
+            np.array([[10, 20], [30, 40]], dtype=np.uint16),
+            "RGGB",
+            "RGBG",
+            (0, 0, 0, 0),
+            40,
+            (1.0, 1.0, 1.0, 1.0),
+        )
+        root = tk.Tk()
+        viewer = _Viewer(root, IMAGES / "_38A5551.CR3", frame, (), None, None)
+        viewer.wait_idle(root)
+        viewer.views = (
+            ImageView("jpeg", "JPEG Mini", _jpeg(80, 40), 80, 40),
+            ImageView("jpeg", "JPEG Full", _jpeg(320, 160), 320, 160),
+        )
+        viewer.index = 0
+        viewer._rebuild_tabs("JPEG Mini")
+        viewer._show_current()
+        viewer.fitted = False
+        viewer.scale = 4
+        viewer.offset = (10.0, 4.0)
+        viewer._render()
+        canvas_w = viewer._canvas_size()[0]
+
+        def width_fraction(scale: float, image_width: int) -> float:
+            return (canvas_w / scale) / image_width
+
+        before = width_fraction(viewer.scale, 80)
+        viewer.notebook.select(1)
+        root.update()
+        self.assertAlmostEqual(width_fraction(viewer.scale, 320), before, places=5)
+        self.assertAlmostEqual(viewer.scale, 1.0, places=5)
+        viewer.notebook.select(0)
+        root.update()
+        self.assertAlmostEqual(width_fraction(viewer.scale, 80), before, places=5)
+        self.assertAlmostEqual(viewer.scale, 4.0, places=5)
+        root.destroy()
+
+
 class ColorPlaceTests(unittest.TestCase):
     def test_switching_bayer_color_keeps_the_same_place(self) -> None:
         offset, scale = _ab_same_place(0, 1, (10.0, 15.0), 4.0)
@@ -724,6 +780,13 @@ class SplitTabTests(unittest.TestCase):
             viewer.wait_idle(root)
             self.assertIsNone(viewer._ab_last_rect)
             self.assertEqual(list(viewer.ab_color_box["values"]), ["Red", "Green(R)", "Green(B)", "Blue"])
+            self.assertEqual(int(viewer.ab_zoom_combo.grid_info()["column"]), 2)
+            self.assertIn("e", str(viewer.ab_zoom_combo.grid_info()["sticky"]))
+            self.assertEqual(str(viewer.ab_zoom_combo.cget("state")), "readonly")
+            viewer.zoom_var.set("50 %")
+            viewer._choose_zoom()
+            self.assertAlmostEqual(viewer.scale, 0.5)
+            self.assertFalse(viewer.fitted)
             viewer._ab_zoom_at(20, 20, 4)
             deadline = time.time() + 2
             while time.time() < deadline and viewer._ab_last_rect is None:
